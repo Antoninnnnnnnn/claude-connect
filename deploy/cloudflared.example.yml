@@ -27,4 +27,6 @@ ingress:
   # Pas de suffixe -api : le proxy GitHub imite github.com, les URLs se lisent comme celles de GitHub.
   - hostname: github.your-domain.example
     service: http://127.0.0.1:8096
+  - hostname: ubereats-api.your-domain.example
+    service: http://127.0.0.1:8097
   - service: http_status:404

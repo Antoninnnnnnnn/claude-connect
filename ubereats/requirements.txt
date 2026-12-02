@@ -1,0 +1,10 @@
+# Same web stack as vinted/ (pinned, tested together).
+fastapi==0.162.7
+starlette==1.10.0
+uvicorn[standard]==0.54.0
+pydantic==2.12.5
+pydantic-settings==2.13.1
+python-dotenv==1.2.2
+mcp==1.30.0
+# Uber Eats answers 403 to non-browser TLS fingerprints (plain httpx/requests): curl_cffi impersonates Chrome.
+curl-cffi==0.15.0

@@ -12,8 +12,9 @@ declare -A VENVS=(
   [ecoledirecte]="venv"
   [youtube]=".venv"
   [github]=".venv"
+  [ubereats]=".venv"
 )
-services=(vinted leboncoin ecoledirecte lacentrale youtube github)
+services=(vinted leboncoin ecoledirecte lacentrale youtube github ubereats)
 selected=""
 live=false
 while [ "$#" -gt 0 ]; do

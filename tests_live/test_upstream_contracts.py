@@ -13,16 +13,16 @@ pytestmark = pytest.mark.live
 # --------------------------------------------------------------------- health
 
 
-@pytest.mark.parametrize("service", ["vinted", "leboncoin", "ecoledirecte", "lacentrale", "youtube"])
+@pytest.mark.parametrize("service", ["vinted", "leboncoin", "ecoledirecte", "lacentrale", "youtube", "ubereats"])
 def test_health_is_up(http, bases, service):
     response = http.get(f"{bases[service]}/health")
     assert response.status_code == 200
     assert response.json()["ok"] is True
 
 
-@pytest.mark.parametrize("service", ["vinted", "leboncoin", "ecoledirecte", "lacentrale", "youtube"])
+@pytest.mark.parametrize("service", ["vinted", "leboncoin", "ecoledirecte", "lacentrale", "youtube", "ubereats"])
 def test_api_key_is_enforced(http, bases, service):
-    path = {"ecoledirecte": "/status", "youtube": "/languages"}.get(service, "/search")
+    path = {"ecoledirecte": "/status", "youtube": "/languages", "ubereats": "/categories"}.get(service, "/search")
     response = http.get(f"{bases[service]}{path}")
     assert response.status_code == 401, "protected endpoint answered without a key"
     assert response.json()["ok"] is False
@@ -368,3 +368,58 @@ def test_youtube_channel_tab_and_sort_still_parse(call):
 def test_youtube_video_metadata_still_parses(call):
     data = call("youtube", "/video", video="dQw4w9WgXcQ").json()["data"]
     assert data["published"].startswith("2009-10-2") and data["views"] > 1_000_000_000
+
+
+# ------------------------------------------------------------------- Uber Eats
+
+UBEREATS_ADDRESS = "Place de la République, Paris"
+
+
+def test_ubereats_search_still_parses(call):
+    """Catches: getSearchFeedV1 renaming store card fields (title, rating, ETA badges)
+    or the address box (mapsSearchV1 + getDeliveryLocationV1) changing shape."""
+    data = call("ubereats", "/search", query="pizza", address=UBEREATS_ADDRESS, limit=15).json()["data"]
+    assert data["location"]["latitude"] and data["location"]["address"], data["location"]
+    stores = data["stores"]
+    assert len(stores) >= 5, data
+    assert all(s["id"] and s["name"] and s["url"].startswith("https://www.ubereats.com/") for s in stores)
+    assert sum(1 for s in stores if s.get("rating")) >= len(stores) // 2, "ratings lost"
+    open_stores = [s for s in stores if s["is_open"]]
+    assert all(s.get("eta_min") for s in open_stores), "delivery times lost on open stores"
+    assert data.get("next_offset"), "search pagination lost"
+
+
+def test_ubereats_stores_feed_is_a_plain_list(call):
+    """Catches: getFeedV1 ignoring the explicit sort and sending the ~450 KB carousel feed again."""
+    data = call("ubereats", "/stores", address=UBEREATS_ADDRESS, limit=40).json()["data"]
+    assert data["count"] >= 20, data
+
+
+def test_ubereats_store_menu_and_item_options(call):
+    """Catches: getStoreV1 catalog sections or getMenuItemV1 customizations changing shape."""
+    store = call("ubereats", "/search", query="McDonald's", address=UBEREATS_ADDRESS, limit=3).json()["data"]["stores"][0]
+    details = call("ubereats", "/store", store=store["url"]).json()["data"]
+    assert details["type"] == "restaurant" and details["address"] and details["item_count"] >= 30, details
+    assert len(details["categories"]) >= 3 and details.get("hours")
+    items = call("ubereats", "/store/items", store=store["id"], limit=80, include_description="false").json()["data"]["items"]
+    assert items and all(i["price"] is not None for i in items[:20])
+    with_options = next(i for i in items if i.get("has_options"))
+    item = call("ubereats", "/store/item", store=store["id"], item=with_options["id"]).json()["data"]["item"]
+    assert item["options"] and item["options"][0]["choices"], item
+
+
+def test_ubereats_grocery_aisle_pages(call):
+    """Catches: grocery aisles (store `aisles`) or getCatalogPresentationV2 pages changing."""
+    stores = call("ubereats", "/search", query="carrefour", address=UBEREATS_ADDRESS, vertical="grocery", limit=10).json()["data"]["stores"]
+    store = next(s for s in stores if "carrefour" in s["name"].lower())
+    details = call("ubereats", "/store", store=store["id"]).json()["data"]
+    assert details["type"] == "grocery" and len(details["aisles"]) >= 10, details
+    aisle = next(a for a in details["aisles"] if "fruits" in a["name"].lower() or "boissons" in a["name"].lower())
+    page = call("ubereats", "/store/items", store=store["id"], category=aisle["id"], limit=10).json()["data"]
+    assert page["count"] >= 5 and all(i["price"] for i in page["items"]), page
+
+
+def test_ubereats_dish_across_stores(call):
+    """Catches: getInStoreSearchV1 changing (the fan-out of /search/items relies on it)."""
+    data = call("ubereats", "/search/items", query="frites", address=UBEREATS_ADDRESS, stores=3).json()["data"]
+    assert data["stores_searched"] >= 1 and data["count"] >= 1, data

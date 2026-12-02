@@ -14,6 +14,7 @@ Chaque connecteur tourne en service independant. Une cle API commune protege tou
 | La Centrale | 8094 | [`lacentrale/`](lacentrale/) | [`LLM_CENTRALE_USAGE.md`](LLM_CENTRALE_USAGE.md) |
 | YouTube | 8095 | [`youtube/`](youtube/) | [`LLM_YOUTUBE_USAGE.md`](LLM_YOUTUBE_USAGE.md) |
 | GitHub | 8096 | [`github/`](github/) | [`LLM_GITHUB_USAGE.md`](LLM_GITHUB_USAGE.md) |
+| Uber Eats | 8097 | [`ubereats/`](ubereats/) | [`LLM_UBEREATS_USAGE.md`](LLM_UBEREATS_USAGE.md) |
 
 ÉcoleDirecte exige Python 3.14 : voir son [guide d'installation et de diagnostic](ecoledirecte/README.md), notamment la validation d'une nouvelle IP par e-mail et la différence entre `/health` et `/ready`.
 
@@ -86,6 +87,13 @@ curl -H "X-API-Key: $API_KEY" \
   "http://127.0.0.1:8094/search?make=RENAULT&model=ZOE&price_max=8000&zip=27000&distance_km=5&limit=5"
 ```
 
+Uber Eats (adresse obligatoire) :
+
+```bash
+curl -H "X-API-Key: $API_KEY" -G "http://127.0.0.1:8097/search" \
+  --data-urlencode "query=sushi" --data-urlencode "address=10 rue de Rivoli, Paris" --data-urlencode "limit=5"
+```
+
 YouTube (sous-titres) :
 
 ```bash
@@ -155,11 +163,11 @@ l'assertion et l'etat du service avant de corriger son parseur.
 
 ## Licence
 
-Usage personnel / auto-heberge. Les APIs interrogent des services tiers (Vinted, Leboncoin, La Centrale, EcoleDirecte) : respecter leurs conditions d'utilisation.
+Usage personnel / auto-heberge. Les APIs interrogent des services tiers (Vinted, Leboncoin, La Centrale, EcoleDirecte, YouTube, Uber Eats) : respecter leurs conditions d'utilisation.
 
 ## Proxies et consommation
 
-- `PROXY_POOL_FILE` (dans `.env`) pointe vers `proxies.local.txt` : une IP sticky par ligne (`host:port:user:pass` ou `user:pass@host:port`), fichier ignore par git. Vinted et Leboncoin prennent toujours l'IP la plus reposee, ne reutilisent jamais une IP avant `*_PROXY_LINE_GAP` secondes (20), mettent une IP au repos 5 min apres un 403/429, et jettent ses cookies a la fin de sa session sticky (29 min).
+- `PROXY_POOL_FILE` (dans `.env`) pointe vers `proxies.local.txt` : une IP sticky par ligne (`host:port:user:pass` ou `user:pass@host:port`), fichier ignore par git. Uber Eats garde une meme IP (connexion chaude) pendant 40 appels puis passe a la plus reposee : voir [`ubereats/README.md`](ubereats/README.md). Vinted et Leboncoin prennent toujours l'IP la plus reposee, ne reutilisent jamais une IP avant `*_PROXY_LINE_GAP` secondes (20), mettent une IP au repos 5 min apres un 403/429, et jettent ses cookies a la fin de sa session sticky (29 min).
 - Chaque requete amont (et chaque reponse servie par le cache) est journalisee dans `logs/traffic-AAAA-MM-JJ.jsonl`.
 - Stats : `python3 traffic_stats.py` (24 h), `python3 traffic_stats.py 48h`, `today`, `7d`, `--svc vinted`, `--lines` pour le detail par IP.
 - `GET /health` de chaque service donne aussi `traffic` (depuis le dernier redemarrage) et `proxy_pool` (IP utilisees, au repos).
