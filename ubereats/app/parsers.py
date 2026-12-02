@@ -449,7 +449,10 @@ def store_bundle(store: dict, locale: str = "fr") -> dict[str, Any]:
         "review_count": parse_count(rating.get("reviewCount")) or parse_count(raw_rating.get("ratingCount")),
         "is_open": is_open,
         "status": text(info.get("workingHoursTagline")) or text(store.get("workingHoursTagline")),
-        "notice": text(as_dict(info.get("storeAvailablityStatus")).get("displayMessage")),
+        # The store is fetched without a delivery point (one cached answer for every address), so Uber judges
+        # the range from the proxy exit IP: "Trop loin pour livrer" would be false. Only time notices are kept.
+        "notice": text(as_dict(info.get("storeAvailablityStatus")).get("displayMessage"))
+        if state not in ("TOO_FAR_TO_DELIVER", "UNKNOWN") else None,
         "address": text(location.get("address")),
         "postal_code": text(location.get("postalCode")),
         "city": text(location.get("city")),
