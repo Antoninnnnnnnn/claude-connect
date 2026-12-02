@@ -13,6 +13,8 @@ from urllib.parse import parse_qsl, unquote_plus, urlencode, urlparse, urlunpars
 from curl_cffi import requests
 
 from app.config import Settings
+from app.proxy_pool import ProxyPool, line_label
+from app.traffic_log import log_traffic
 from app.models import PriceStats, SearchResult
 
 try:
@@ -70,6 +72,14 @@ class LeboncoinError(RuntimeError):
     pass
 
 
+class LeboncoinNotFound(LeboncoinError):
+    pass
+
+
+class LeboncoinInvalid(LeboncoinError):
+    """The caller sent a value we cannot map (unknown category/location): not retryable, HTTP 422."""
+
+
 class LeboncoinClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -79,10 +89,16 @@ class LeboncoinClient:
         self._throttle_lock = threading.Lock()
         self._last_request = 0.0
         self._proxy_index = 0
+        self._proxy_until = 0.0
+        self._pool = ProxyPool(settings.proxy_urls(), min_gap=settings.lbc_proxy_line_gap,
+                               rest=settings.lbc_proxy_rest, sticky_ttl=settings.lbc_proxy_sticky_ttl,
+                               max_wait=settings.lbc_proxy_max_wait)
+        self._gone: dict[str, float] = {}
+        self._datadome_saved: dict[str | None, tuple[str, str, str]] = {}
+        self._traffic = {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "line_switches": 0}
         self._next_data_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-        self._session: Any = None
-        self._session_proxy: str | None = None
-        self._session_born = 0.0
+        # One session (cookie jar + connection) per proxy line: cookies stay tied to the IP that minted them.
+        self._sessions: dict[str | None, tuple[Any, float]] = {}
 
     def search(
         self,
@@ -116,7 +132,10 @@ class LeboncoinClient:
         metadata: dict[str, Any] = {}
         source_pages: list[int] = []
 
-        for page_number in range(page, page + pages_to_fetch):
+        # One API "page" of `limit` ads spans `pages_to_fetch` upstream pages of 35. Without this
+        # offset, page=2 re-read upstream pages 2..4 and overlapped page=1 (1..3) by two thirds.
+        first_source_page = (page - 1) * pages_to_fetch + 1
+        for page_number in range(first_source_page, first_source_page + pages_to_fetch):
             search_url = self._build_search_url(
                 text=text,
                 category=category,
@@ -143,7 +162,7 @@ class LeboncoinClient:
                 if not metadata:
                     metadata = {
                         "total": search_data.get("total"),
-                        "max_pages": search_data.get("max_pages"),
+                        "max_pages": self._request_max_pages(search_data.get("max_pages"), pages_to_fetch),
                     }
                     if debug:
                         metadata.update(
@@ -157,7 +176,7 @@ class LeboncoinClient:
                         )
             except Exception as exc:
                 failures.append(f"page {page_number}: {exc}")
-                if page_number == page and not ads:
+                if page_number == first_source_page and not ads:
                     break
 
         if not ads and failures:
@@ -190,6 +209,13 @@ class LeboncoinClient:
         if failures:
             data["failures"] = failures
         return data
+
+    @staticmethod
+    def _request_max_pages(upstream_max: Any, pages_to_fetch: int) -> Any:
+        """Convert Leboncoin's count of 35-ad pages into pages of this API's `limit`."""
+        if isinstance(upstream_max, int) and upstream_max > 0:
+            return math.ceil(upstream_max / pages_to_fetch)
+        return upstream_max
 
     def ad(
         self,
@@ -312,16 +338,25 @@ class LeboncoinClient:
             keywords["text"] = unquote_plus(keywords["text"])
 
     def _fetch_ad_json(self, ad_id: str) -> dict[str, Any]:
+        if ad_id in self._gone:
+            raise LeboncoinNotFound("Leboncoin resource not found")
         cache_key = f"ad:{ad_id}"
-        cached = self._cached_json(cache_key)
+        cached = self._cached_json(cache_key, ttl=self.settings.lbc_ad_cache_ttl)
         if cached is not None:
             return cached
-        data = self._request_json("GET", AD_ENDPOINT.format(ad_id=ad_id), needs_cookie=True)
+        try:
+            data = self._request_json("GET", AD_ENDPOINT.format(ad_id=ad_id), needs_cookie=True)
+        except LeboncoinNotFound:
+            with self._lock:
+                self._gone[ad_id] = time.time()
+                if len(self._gone) > 20000:
+                    self._gone.pop(next(iter(self._gone)))
+            raise
         self._store_json(cache_key, data)
         return data
 
-    def _cached_json(self, key: str) -> dict[str, Any] | None:
-        ttl = max(0.0, float(self.settings.lbc_cache_ttl))
+    def _cached_json(self, key: str, ttl: float | None = None) -> dict[str, Any] | None:
+        ttl = max(0.0, float(self.settings.lbc_cache_ttl if ttl is None else ttl))
         if ttl <= 0:
             return None
         now = time.monotonic()
@@ -333,7 +368,8 @@ class LeboncoinClient:
             if now - cached_at > ttl:
                 self._next_data_cache.pop(key, None)
                 return None
-            return data
+        log_traffic("leboncoin", "ad" if key.startswith("ad:") else "search", "cache", 0)
+        return data
 
     def _store_json(self, key: str, data: dict[str, Any]) -> None:
         max_entries = max(0, int(self.settings.lbc_cache_max_entries))
@@ -354,35 +390,33 @@ class LeboncoinClient:
         return session
 
     def _acquire_session(self, proxy: str | None) -> Any:
-        """Reuse a warm session (and its DataDome cookie) instead of re-handshaking every call.
-
-        Keeping the cookie jar alive is the main bandwidth saver: a fresh session has to be
-        primed before the ad endpoint accepts it, and each prime costs an extra round trip.
-        """
+        """Reuse the line's warm session (cookies, connection) instead of re-handshaking every call."""
         ttl = max(0.0, float(self.settings.lbc_session_ttl))
+        expired_ip = self._pool.session_expired(proxy)
         with self._lock:
-            fresh_enough = ttl > 0 and (time.monotonic() - self._session_born) < ttl
-            if self._session is not None and self._session_proxy == proxy and fresh_enough:
-                return self._session
-            self._drop_session_locked()
-            self._session = self._new_session(proxy)
-            self._session_proxy = proxy
-            self._session_born = time.monotonic()
-            return self._session
+            entry = self._sessions.get(proxy)
+            if entry is not None and not expired_ip and ttl > 0 and time.monotonic() - entry[1] < ttl:
+                return entry[0]
+            self._drop_session_locked(proxy)
+            session = self._new_session(proxy)
+            self._sessions[proxy] = (session, time.monotonic())
+            return session
 
-    def _drop_session_locked(self) -> None:
-        if self._session is not None:
-            try:
-                self._session.close()
-            except Exception:
-                pass
-        self._session = None
-        self._session_proxy = None
-        self._session_born = 0.0
+    def _drop_session_locked(self, proxy: Any = ...) -> None:
+        targets = list(self._sessions) if proxy is ... else [proxy]
+        for key in targets:
+            entry = self._sessions.pop(key, None)
+            self._datadome_saved.pop(key, None)
+            if entry is not None:
+                try:
+                    entry[0].close()
+                except Exception:
+                    pass
 
-    def _drop_session(self) -> None:
+    def _drop_session(self, proxy: Any = ...) -> None:
+        """Drop one line's session, or every session when called without argument."""
         with self._lock:
-            self._drop_session_locked()
+            self._drop_session_locked(proxy)
 
     def close(self) -> None:
         """Release the warm session and its connection pool on shutdown."""
@@ -390,7 +424,14 @@ class LeboncoinClient:
             self._drop_session_locked()
             self._next_data_cache.clear()
 
-    def _prime_session(self, session: Any) -> None:
+    def _strip_datadome(self, session: Any, line: str | None = None) -> None:
+        """Remove the DataDome cookie before a search, but keep it aside (per line) for the ad endpoint."""
+        for cookie in list(session.cookies.jar):
+            if cookie.name == "datadome":
+                self._datadome_saved[line] = (cookie.value, cookie.domain, cookie.path)
+                session.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
+
+    def _prime_session(self, session: Any, line: str | None = None) -> None:
         """Mint a DataDome cookie with the cheapest request that produces one.
 
         The homepage works but weighs ~400KB; a 1-result search POST is ~8KB and mints the
@@ -398,7 +439,14 @@ class LeboncoinClient:
         """
         if session.cookies.get("datadome"):
             return
-        session.post(
+        saved = self._datadome_saved.get(line)
+        if saved is not None:
+            # Reuse the cookie minted by an earlier search on this line: no extra priming request.
+            value, domain, path = saved
+            session.cookies.set("datadome", value, domain=domain, path=path)
+            return
+        started = time.monotonic()
+        response = session.post(
             SEARCH_ENDPOINT,
             json={
                 "filters": {},
@@ -411,6 +459,7 @@ class LeboncoinClient:
             },
             timeout=self.settings.lbc_timeout,
         )
+        self._count_traffic(response, SEARCH_ENDPOINT, line, time.monotonic() - started, kind="prime")
 
     def _request_json(
         self,
@@ -420,37 +469,55 @@ class LeboncoinClient:
         needs_cookie: bool = False,
     ) -> dict[str, Any]:
         last_error = None
-        candidates = self._proxy_candidates()
         for attempt in range(self.settings.lbc_max_retries + 1):
-            self._throttle()
-            proxy = candidates[attempt % len(candidates)]
+            started_at = time.monotonic()
+            proxy = self._pick_proxy(attempt)
+            if proxy is None:
+                # Direct mode only: with the proxy pool each IP is paced by the pool, and a global
+                # spacing would serialize the agents' parallel calls for nothing.
+                self._throttle()
             session = self._acquire_session(proxy)
             try:
                 if needs_cookie:
-                    self._prime_session(session)
+                    self._prime_session(session, proxy)
+                else:
+                    # The search endpoint 403s any session that carries a DataDome cookie, and every
+                    # response (even a 200) sets one: reusing the session as-is makes every search
+                    # after the first fail. Only the ad endpoint needs the cookie.
+                    self._strip_datadome(session, proxy)
                 started = time.monotonic()
                 response = session.request(method, url, json=payload, timeout=self.settings.lbc_timeout)
                 elapsed = time.monotonic() - started
+                self._count_traffic(response, url, proxy, elapsed)
                 if elapsed > self.settings.lbc_slow_session_seconds:
                     # The session is pinned to one residential exit IP for its whole life, so a
                     # slow answer means every later call would be slow too. Retire it and let the
                     # next request draw a new IP; the current response is still usable.
-                    self._drop_session()
+                    self._drop_session(proxy)
                 if response.status_code == 403:
                     # A burnt residential exit IP, not a rate limit: the next connection gets a
                     # different one, so reconnect immediately instead of backing off.
                     last_error = "blocked: HTTP 403"
-                    self._drop_session()
+                    self._drop_session(proxy)
+                    if needs_cookie:
+                        self._datadome_saved.pop(proxy, None)  # the ad endpoint rejected this cookie
+                    if proxy is None:
+                        self._enter_proxy_mode()
+                    else:
+                        self._rest_line(proxy, "HTTP 403")
                 elif response.status_code == 429:
                     last_error = "rate limited: HTTP 429"
-                    self._drop_session()
+                    self._drop_session(proxy)
+                    if proxy is not None:
+                        self._rest_line(proxy, "HTTP 429")
                     time.sleep(min(2**attempt, 8))
                 elif response.status_code in {404, 410}:
-                    raise LeboncoinError("Leboncoin resource not found")
+                    raise LeboncoinNotFound("Leboncoin resource not found")
                 elif response.status_code >= 400:
                     last_error = f"HTTP {response.status_code}"
                     time.sleep(min(2**attempt, 8))
                 else:
+                    self._pool.ok(proxy)
                     try:
                         return response.json()
                     except Exception as exc:
@@ -461,7 +528,13 @@ class LeboncoinClient:
             except Exception as exc:
                 # Usually a tarpitted exit IP timing out; a fresh connection re-rolls it.
                 last_error = f"{type(exc).__name__}: {exc}"
-                self._drop_session()
+                self._drop_session(proxy)
+                log_traffic("leboncoin", self._traffic_kind(url), "error", 0, via=line_label(proxy),
+                            ms=(time.monotonic() - started_at) * 1000)
+                if proxy is not None:
+                    # The gateway could not open this sticky session (CONNECT 503, abrupt close, timeout):
+                    # rest the line so the retry, and the next calls, take a healthy IP.
+                    self._rest_line(proxy, type(exc).__name__)
             logger.warning(
                 "leboncoin attempt %s/%s failed via %s: %s",
                 attempt + 1,
@@ -485,24 +558,63 @@ class LeboncoinClient:
                 time.sleep(wait_for)
             self._last_request = time.monotonic()
 
-    def _proxy_candidates(self) -> list[str | None]:
-        # Always route through the residential pool: it keeps the server's own IP out of
-        # DataDome's reputation table. Some exit IPs are burnt (403) or bandwidth-throttled,
-        # hence the retry loop walking the pool. Direct access is only used when no proxy is
-        # configured at all, or when LBC_ALLOW_DIRECT_FALLBACK is enabled as a last resort.
-        candidates: list[str | None] = list(self.settings.proxy_urls())
-        if not candidates:
-            return [None]
-        if self.settings.lbc_rotate_proxy_per_request and len(candidates) > 1:
-            # Start each request at the next pool entry, otherwise a healthy first proxy
-            # would serve every single call and the rest of the pool would stay idle.
-            with self._lock:
-                offset = self._proxy_index % len(candidates)
-                self._proxy_index += 1
-            candidates = candidates[offset:] + candidates[:offset]
-        if self.settings.lbc_allow_direct_fallback:
-            candidates.append(None)
-        return candidates
+    def _enter_proxy_mode(self) -> None:
+        """After a direct 403, route through the proxy pool for the cooldown window."""
+        if not self.settings.proxy_urls():
+            return
+        cooldown = max(0.0, float(self.settings.lbc_proxy_cooldown))
+        with self._lock:
+            already = self._proxy_until > time.monotonic()
+            self._proxy_until = time.monotonic() + cooldown
+        if not already:
+            logger.warning("leboncoin: 403 on direct IP, switching to proxy for %.0f s", cooldown)
+
+    @staticmethod
+    def _traffic_kind(url: str) -> str:
+        if "/finder/search" in url:
+            return "search"
+        if "/classified/" in url:
+            return "ad"
+        return "other"
+
+    def _count_traffic(self, response: Any, url: str, proxy: str | None = None, elapsed: float | None = None,
+                       kind: str | None = None) -> None:
+        size = int(getattr(response, "download_size", 0) or 0)
+        log_traffic("leboncoin", kind or self._traffic_kind(url), response.status_code, size,
+                    enc=response.headers.get("content-encoding"), via=line_label(proxy),
+                    ms=None if elapsed is None else elapsed * 1000)
+        with self._lock:
+            self._traffic["requests"] += 1
+            self._traffic["wire_bytes"] += size
+            if response.status_code == 200 and size > 4000 and not response.headers.get("content-encoding"):
+                self._traffic["uncompressed"] += 1
+                logger.warning("leboncoin: uncompressed response for %s (%d bytes)", url, size)
+
+    def traffic(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._traffic)
+
+    def _rest_line(self, proxy: str, reason: str) -> None:
+        """A 403/429 rests this proxy line; its session is dropped, the next attempt takes another IP."""
+        self._pool.rest(proxy)
+        with self._lock:
+            self._traffic["line_switches"] += 1
+        logger.warning("leboncoin: %s on %s, line rested (%d/%d resting, %d saturated)", reason, line_label(proxy),
+                       self._pool.stats()["resting"], len(self._pool), self._pool.saturated)
+
+    def _pick_proxy(self, attempt: int) -> str | None:
+        """The proxy line idle the longest, waiting first if every IP was used too recently."""
+        if not self._pool:
+            return None
+        if not (self.settings.lbc_proxy_always or time.monotonic() < self._proxy_until):
+            return None
+        line, wait = self._pool.acquire()
+        if wait > 0:
+            time.sleep(wait)
+        return line
+
+    def pool_stats(self) -> dict[str, int]:
+        return self._pool.stats()
 
     @staticmethod
     def _headers(impersonate: str = "safari_ios") -> dict[str, str]:
@@ -542,6 +654,13 @@ class LeboncoinClient:
         url: str | None,
     ) -> str:
         if url:
+            parsed_url = urlparse(url if url.startswith("http") else f"{LEBONCOIN_HOST}{url}")
+            host_ok = parsed_url.netloc.lower().removeprefix("www.") == "leboncoin.fr"
+            if not host_ok or not parsed_url.path.rstrip("/").startswith("/recherche"):
+                raise LeboncoinInvalid(
+                    "URL non prise en charge : utiliser une adresse de recherche Leboncoin "
+                    "(https://www.leboncoin.fr/recherche?text=...&category=...&price=10-60), "
+                    "ou les paramètres text, category, location, price_min, price_max.")
             return self._with_page(url, page)
 
         params: dict[str, str] = {}
@@ -584,9 +703,15 @@ class LeboncoinClient:
             for item in lbc.Category:
                 if self._key(item.name) == key:
                     return item.value
-        raise LeboncoinError(f"Unknown category: {category}")
+        raise LeboncoinInvalid(f"Unknown category: {category}")
 
-    def _location_value(
+    def _location_value(self, **kwargs: Any) -> str | None:
+        try:
+            return self._parse_location(**kwargs)
+        except (TypeError, ValueError):
+            raise LeboncoinInvalid(f"Invalid location: {kwargs.get('location')}") from None
+
+    def _parse_location(
         self,
         *,
         location: str | None,
@@ -625,7 +750,7 @@ class LeboncoinClient:
             for region in lbc.Region:
                 if self._key(region.name) == key:
                     return f"r_{region.value[0]}"
-        raise LeboncoinError(f"Unknown location: {location}")
+        raise LeboncoinInvalid(f"Unknown location: {location}")
 
     @staticmethod
     def _range_value(minimum: float | None, maximum: float | None) -> str | None:
@@ -654,6 +779,7 @@ class LeboncoinClient:
         attributes = ad.get("attributes")
         attribute_lookup = self._attribute_lookup(attributes)
         category_key, category_path = self._category_info(ad.get("category_id"))
+        final_price, final_price_note = self._final_price_info(ad, self._attribute_values(attribute_lookup, "shipping_type"))
         return SearchResult(
             id=ad_id,
             title=ad.get("subject"),
@@ -669,6 +795,9 @@ class LeboncoinClient:
             price=self._price(ad),
             old_price=self._float_value(self._attribute_value(attribute_lookup, "old_price")),
             currency="EUR",
+            buyer_fee=self._cents_to_euros((ad.get("buyer_fee") or {}).get("amount")) if isinstance(ad.get("buyer_fee"), dict) else None,
+            final_price=final_price,
+            final_price_note=final_price_note,
             url=url,
             image=images[0] if include_image and images else None,
             image_count=self._image_count(ad, images),
@@ -680,7 +809,7 @@ class LeboncoinClient:
             location=self._compact_location(ad.get("location"), include_coordinates=include_coordinates),
             owner=self._compact_owner(ad.get("owner")) if include_owner else None,
             seller_rating=self._seller_rating(attribute_lookup),
-            shipping=self._shipping(attribute_lookup),
+            shipping=self._shipping(attribute_lookup, ad.get("shipping_fees")),
             options=self._compact_options(ad.get("options"), ad.get("is_boosted")),
             attributes=self._compact_attributes(attributes) if include_attributes else None,
             attributes_map=self._attributes_map(attributes) if include_attributes else None,
@@ -756,8 +885,44 @@ class LeboncoinClient:
             return None
         return {key: value for key, value in {"score": score, "count": count}.items() if value is not None}
 
-    def _shipping(self, attributes: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    @staticmethod
+    def _cents_to_euros(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return round(value / 100, 2)
+
+    def _shipping_fees(self, fees: Any) -> list[dict[str, Any]]:
+        """Per-carrier delivery price (EUR) as exposed by the search endpoint (`shipping_fees`, in cents)."""
+        result = []
+        if isinstance(fees, list):
+            for fee in fees:
+                if not isinstance(fee, dict):
+                    continue
+                price = self._cents_to_euros(fee.get("price"))
+                if price is not None and fee.get("shipping_type"):
+                    result.append({"method": fee["shipping_type"], "price": price})
+        return result
+
+    def _final_price_info(self, ad: dict[str, Any], methods: list[str] | None = None) -> tuple[float | None, str | None]:
+        """Final price to show: price + buyer fee + cheapest delivery, or the bare price for in-person only."""
+        price = self._price(ad)
+        if price is None:
+            return None, None
+        fees = self._shipping_fees(ad.get("shipping_fees"))
+        if fees:
+            buyer_fee = 0.0
+            if isinstance(ad.get("buyer_fee"), dict):
+                buyer_fee = self._cents_to_euros(ad["buyer_fee"].get("amount")) or 0.0
+            cheapest = min(fees, key=lambda fee: fee["price"])
+            total = round(price + buyer_fee + cheapest["price"], 2)
+            return total, f"Prix + frais de service + livraison {cheapest['method']} (la moins chère) ; hors main propre."
+        if methods and set(methods) <= {"face_to_face"}:
+            return price, "Remise en main propre uniquement : pas de livraison ni de frais de service."
+        return None, None
+
+    def _shipping(self, attributes: dict[str, dict[str, Any]], fees: Any = None) -> dict[str, Any] | None:
         data = {
+            "fees": self._shipping_fees(fees),
             "shippable": self._bool_value(self._attribute_value(attributes, "shippable")),
             "methods": self._attribute_values(attributes, "shipping_type"),
             "parcel_size": self._attribute_value(attributes, "estimated_parcel_size"),

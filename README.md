@@ -15,6 +15,8 @@ Chaque connecteur tourne en service independant. Une cle API commune protege tou
 | YouTube | 8095 | [`youtube/`](youtube/) | [`LLM_YOUTUBE_USAGE.md`](LLM_YOUTUBE_USAGE.md) |
 | GitHub | 8096 | [`github/`](github/) | [`LLM_GITHUB_USAGE.md`](LLM_GITHUB_USAGE.md) |
 
+ÉcoleDirecte exige Python 3.14 : voir son [guide d'installation et de diagnostic](ecoledirecte/README.md), notamment la validation d'une nouvelle IP par e-mail et la différence entre `/health` et `/ready`.
+
 ## Demarrage rapide
 
 ```bash
@@ -126,6 +128,12 @@ Chaque service a ses tests dans son propre virtualenv. Lanceur unique :
 scripts/run_tests.sh
 ```
 
+Pour un seul connecteur, avec vérification de l'accès réel :
+
+```bash
+scripts/run_tests.sh --service ecoledirecte --live
+```
+
 Deux niveaux, pour deux modes de panne differents :
 
 - **Tests unitaires** (`<service>/tests/`) : hors reseau, rapides. Ils figent notre
@@ -141,9 +149,18 @@ scripts/run_tests.sh --live
 ```
 
 Les canaris exigent les services demarres et le `.env` reel. Un echec de canari
-signale que le site a bouge, pas que le code a regresse : lire l'assertion, puis
-corriger le parseur du service concerne.
+signale une indisponibilite, une session refusee ou un contrat qui a change :
+les erreurs 5xx font echouer les controles au lieu d'etre ignorees. Lire
+l'assertion et l'etat du service avant de corriger son parseur.
 
 ## Licence
 
 Usage personnel / auto-heberge. Les APIs interrogent des services tiers (Vinted, Leboncoin, La Centrale, EcoleDirecte) : respecter leurs conditions d'utilisation.
+
+## Proxies et consommation
+
+- `PROXY_POOL_FILE` (dans `.env`) pointe vers `proxies.local.txt` : une IP sticky par ligne (`host:port:user:pass` ou `user:pass@host:port`), fichier ignore par git. Vinted et Leboncoin prennent toujours l'IP la plus reposee, ne reutilisent jamais une IP avant `*_PROXY_LINE_GAP` secondes (20), mettent une IP au repos 5 min apres un 403/429, et jettent ses cookies a la fin de sa session sticky (29 min).
+- Chaque requete amont (et chaque reponse servie par le cache) est journalisee dans `logs/traffic-AAAA-MM-JJ.jsonl`.
+- Stats : `python3 traffic_stats.py` (24 h), `python3 traffic_stats.py 48h`, `today`, `7d`, `--svc vinted`, `--lines` pour le detail par IP.
+- `GET /health` de chaque service donne aussi `traffic` (depuis le dernier redemarrage) et `proxy_pool` (IP utilisees, au repos).
+

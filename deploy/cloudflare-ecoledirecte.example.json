@@ -1,0 +1,15 @@
+{
+  "name": "EcoleDirecte API configuration",
+  "kind": "zone",
+  "phase": "http_config_settings",
+  "rules": [
+    {
+      "ref": "ecoledirecte_api_clients",
+      "description": "Allow REST clients on the EcoleDirecte API hostname",
+      "expression": "(http.host eq \"ecoledirecte-api.your-domain.example\")",
+      "action": "set_config",
+      "action_parameters": { "bic": false },
+      "enabled": true
+    }
+  ]
+}

@@ -1,7 +1,9 @@
-# Pinned to the versions this service is running and tested against.
-fastapi==0.115.6
-uvicorn[standard]==0.32.1
-pydantic==2.10.4
-pydantic-settings==2.7.1
+fastapi==0.162.7
+starlette==1.10.0
+uvicorn[standard]==0.54.0
+pydantic==2.12.5
+pydantic-settings==2.13.1
 python-dotenv==1.2.2
 httpx==0.28.1
+mcp==1.30.0
+selectolax==1.0.2

@@ -18,6 +18,9 @@ class SearchResult(BaseModel):
     price: float | None = None
     old_price: float | None = None
     currency: str | None = "EUR"
+    buyer_fee: float | None = None
+    final_price: float | None = None
+    final_price_note: str | None = None
     url: str | None = None
     image: str | None = None
     image_count: int | None = None

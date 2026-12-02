@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -44,24 +45,15 @@ def pytest_collection_modifyitems(config, items):
 
 def _load_env() -> dict[str, str]:
     """Read the shared .env without importing any service package."""
-    values: dict[str, str] = {}
     env_path = WORKSPACE_ROOT / ".env"
-    if not env_path.exists():
-        return values
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        values[key.strip()] = value.strip()
-    return values
+    return {key: value for key, value in dotenv_values(env_path).items() if value is not None} if env_path.exists() else {}
 
 
 @pytest.fixture(scope="session")
 def api_key() -> str:
     key = os.environ.get("API_KEY") or _load_env().get("API_KEY")
     if not key:
-        pytest.skip("API_KEY not available")
+        pytest.fail("API_KEY not available: configure .env before running live canaries")
     return key
 
 
@@ -75,20 +67,21 @@ def bases() -> dict[str, str]:
 
 @pytest.fixture(scope="session")
 def http():
-    httpx = pytest.importorskip("httpx")
-    with httpx.Client(timeout=90.0) as session:
+    try:
+        import httpx
+    except ImportError:
+        pytest.fail("httpx is missing: install requirements-dev.txt before running live canaries")
+    with httpx.Client(timeout=90.0, headers={"User-Agent": "claude-connect-contract-tests/1.2"}) as session:
         yield session
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def call(http, api_key, bases):
     def _call(service: str, path: str, allow_errors: bool = False, **params):
         """GET an endpoint with the API key.
 
-        A 5xx normally means the upstream is down rather than that our parsing
-        broke, so the test skips instead of failing. Pass `allow_errors=True`
-        when the error status is the thing being asserted (this API returns 502
-        for a refused upstream URL, which is a correct answer, not an outage).
+        An unavailable upstream must fail a live canary instead of producing a
+        green run with skipped tests. Use allow_errors for expected error cases.
         """
         response = http.get(
             f"{bases[service]}{path}",
@@ -96,7 +89,16 @@ def call(http, api_key, bases):
             headers={"X-API-Key": api_key},
         )
         if not allow_errors and response.status_code >= 500:
-            pytest.skip(f"{service}{path} unavailable: HTTP {response.status_code}")
+            pytest.fail(f"{service}{path} unavailable: HTTP {response.status_code}")
         return response
 
     return _call
+
+
+@pytest.fixture(scope="session")
+def ecoledirecte_ready(call):
+    # Trigger the lazy login once for this run. If it fails, dependent checks
+    # stop here instead of multiplying failed logins on each data endpoint.
+    response = call("ecoledirecte", "/ready", allow_errors=True)
+    assert response.status_code == 200, f"EcoleDirecte not ready: HTTP {response.status_code}, check /status and /mfa"
+    assert response.json() == {"ok": True, "data": {"status": "ready"}}

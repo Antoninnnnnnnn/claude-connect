@@ -95,6 +95,23 @@ def test_extract_item_attribute_missing():
     assert VintedClient._extract_item_attribute("<html></html>", "item-attributes-size", "size") is None
 
 
+def test_item_page_uses_familiar_size_link_when_standard_size_is_absent(client):
+    html = '''<div data-testid="item-attributes-size_familiar">
+      <div>Taille</div><a data-testid="item-attributes-size_familiar-link"><span>L</span></a>
+    </div><div data-testid="seller-last-logged-in">Vu la dernière fois :  il y a une heure</div>'''
+    parsed = client._parse_item_page(html, FINAL_URL)
+    assert parsed["size"] == "L"
+    assert parsed["seller"]["last_seen"] == "Vu la dernière fois : il y a une heure"
+
+
+def test_size_attribute_does_not_leak_from_next_attribute(client):
+    html = '''<div data-testid="item-attributes-size_familiar">
+      <a data-testid="item-attributes-size_familiar-link">M</a></div>
+      <div data-testid="item-attributes-status"><span itemProp="status">
+        <span class="web_ui__Text__bold">Très bon état</span></span></div>'''
+    assert client._parse_item_page(html, FINAL_URL)["size"] == "M"
+
+
 # ----------------------------------------------------------------- price text
 
 
@@ -242,3 +259,25 @@ def test_normalize_item_from_parsed_page(client, item_page_html):
     assert result.seller["login"] == "supervendeur"
     assert result.seller["rating"] == 4.8
     assert result.photo == "https://images.vinted.net/main.jpg"
+
+
+def test_final_price_adds_delivery_to_total_with_protection():
+    from app.vinted_client import VintedClient
+
+    assert VintedClient._final_price(158.2, 22.3) == 180.5
+    assert VintedClient._final_price(158.2, None) is None
+    assert VintedClient._final_price(None, 4.95) is None
+    assert "à partir de" in VintedClient._final_price_note(22.3, "à partir de 22,30 €")
+    assert VintedClient._final_price_note(4.95, "4,95 €") is None
+
+
+def test_price_is_read_when_vinted_nests_it_in_child_tags():
+    from app.vinted_client import VintedClient
+
+    html = ('<div data-testid="item-price"><p class="x">25,00 €</p></div>'
+            '<button aria-label="26,95 €"><span data-testid="total-combined-price">26,95 €</span></button>'
+            '<div data-testid="item-shipping-banner-price"><span>à partir de <b>10,49 €</b></span></div>')
+    assert VintedClient._parse_price_text(VintedClient._extract_testid_text(html, "item-price")) == 25.0
+    assert VintedClient._parse_price_text(VintedClient._extract_testid_text(html, "total-combined-price")) == 26.95
+    assert VintedClient._parse_price_text(VintedClient._extract_testid_text(html, "item-shipping-banner-price")) == 10.49
+    assert VintedClient._extract_testid_text("<p>nothing</p>", "item-price") is None

@@ -1,3 +1,7 @@
+import os
+import tempfile
+
+os.environ.setdefault("TRAFFIC_LOG_DIR", tempfile.mkdtemp(prefix="traffic-test-"))
 import sys
 from pathlib import Path
 

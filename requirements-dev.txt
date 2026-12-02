@@ -3,3 +3,5 @@
 #     $v/bin/pip install -r requirements-dev.txt
 #   done
 pytest==9.1.1
+# FastAPI integration tests and live contract canaries.
+httpx==0.28.1

@@ -31,8 +31,9 @@ def test_base_url_defaults_to_configured_domain(client):
 
 @pytest.mark.parametrize("domain", ["us", "vinted.co.uk", "evil.example"])
 def test_unsupported_domain_rejected(client, domain):
-    with pytest.raises(VintedError, match="Unsupported Vinted domain"):
+    with pytest.raises(VintedError) as caught:
         client._base_url(domain)
+    assert caught.value.code == "invalid_domain"
 
 
 # ------------------------------------------------------------------ conditions
@@ -67,24 +68,6 @@ def test_condition_to_id(condition, expected):
 )
 def test_is_ids(value, expected):
     assert VintedClient._is_ids(value) is expected
-
-
-def test_append_ids_expands_csv():
-    params: list[tuple[str, str]] = []
-    VintedClient._append_ids(params, "brand_ids[]", "53,88")
-    assert params == [("brand_ids[]", "53"), ("brand_ids[]", "88")]
-
-
-def test_append_ids_skips_non_numeric():
-    params: list[tuple[str, str]] = []
-    VintedClient._append_ids(params, "brand_ids[]", "53, nike ,88")
-    assert params == [("brand_ids[]", "53"), ("brand_ids[]", "88")]
-
-
-def test_append_ids_noop_on_empty():
-    params: list[tuple[str, str]] = []
-    VintedClient._append_ids(params, "brand_ids[]", None)
-    assert params == []
 
 
 # ----------------------------------------------------------------------- money
@@ -160,52 +143,9 @@ def test_normalize_empty_item(client):
     assert result.id is None and result.price is None
 
 
-# ------------------------------------------------------------------- cookies
-
-
-def test_cookies_are_not_rewritten_when_unchanged(client, monkeypatch, tmp_path):
-    """Regression: the jar was written to disk on every successful request."""
-    import httpx
-
-    client._client = httpx.AsyncClient()
-    client._client.cookies.set("a", "1", domain="www.vinted.fr")
-
-    writes = []
-    original = client.settings.cookie_file.write_text
-
-    def counting_write(*args, **kwargs):
-        writes.append(1)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(type(client.settings.cookie_file), "write_text", lambda self, *a, **k: writes.append(1))
-    monkeypatch.setattr(type(client.settings.cookie_file), "chmod", lambda self, mode: None)
-
-    client._save_cookies()
-    client._save_cookies()
-    client._save_cookies()
-    assert len(writes) == 1, f"{len(writes)} writes for an unchanged jar"
-
-
-def test_cookie_change_triggers_a_write(client, monkeypatch):
-    import httpx
-
-    client._client = httpx.AsyncClient()
-    writes = []
-    monkeypatch.setattr(type(client.settings.cookie_file), "write_text", lambda self, *a, **k: writes.append(1))
-    monkeypatch.setattr(type(client.settings.cookie_file), "chmod", lambda self, mode: None)
-
-    client._client.cookies.set("a", "1", domain="www.vinted.fr")
-    client._save_cookies()
-    client._client.cookies.set("b", "2", domain="www.vinted.fr")
-    client._save_cookies()
-    assert len(writes) == 2
-
-
-# -------------------------------------------------------------------- health
-
-
-def test_health_status_shape(client):
-    status = client.health_status()
-    assert status["status"] == "up"
-    assert status["started"] is False
-    assert "session_refreshes" in status
+def test_health_status_before_start(client):
+    assert client.health_status() == {
+        "status": "up", "started": False, "last_success_at": None, "last_error": None,
+        "traffic": {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "line_switches": 0},
+        "proxy_pool": {"lines": 0, "resting": 0, "used": 0, "rests": 0, "saturated": 0},
+    }

@@ -12,6 +12,8 @@ ExecStart=/bin/bash -lc 'exec /path/to/claude-connect/ecoledirecte/venv/bin/uvic
 Restart=always
 RestartSec=5
 MemoryMax=256M
+UMask=0077
+TimeoutStopSec=15
 StandardOutput=journal
 StandardError=journal
 
