@@ -27,6 +27,7 @@ SERVICES = {
     "ecoledirecte": ("LIVE_BASE_ECOLEDIRECTE", "http://127.0.0.1:8093"),
     "lacentrale": ("LIVE_BASE_CENTRALE", "http://127.0.0.1:8094"),
     "youtube": ("LIVE_BASE_YOUTUBE", "http://127.0.0.1:8095"),
+    "ubereats": ("LIVE_BASE_UBEREATS", "http://127.0.0.1:8097"),
 }
 
 

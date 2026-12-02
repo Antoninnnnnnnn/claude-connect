@@ -1,0 +1,908 @@
+"""Uber Eats client: the site's JSON RPC layer, a proxy pool, caches and the search features.
+
+Everything ubereats.com shows comes from one RPC layer:
+    POST https://www.ubereats.com/_p/api/<rpc>?localeCode=fr
+    header x-csrf-token: x (any value; absent -> 403), browser TLS fingerprint (plain httpx -> 403)
+    answer {"status": "success", "data": ...} or {"status": "failure", "data": {"message", "code"}} (HTTP 200!)
+The delivery point travels in the `uev2.loc` cookie (url-quoted JSON, only latitude/longitude are read),
+pickup in `uev2.diningMode=PICKUP`. Reverse engineering first published by omkarcloud/uber-eats-scraper (MIT).
+
+Bandwidth (measured 2026-12 through a residential proxy, gzip on the wire):
+    getFeedV1 without sort/filter   ~450 KB   home feed carousels: never sent, a sort is always set (~33 KB)
+    getSearchFeedV1                  ~0.5 KB per store, honours pageSize
+    getStoreV1                       60-90 KB  whole menu; cached 30 min, shared by every store endpoint
+    getCatalogPresentationV2         ~16 KB    one grocery aisle page (60 products)
+    getInStoreSearchV1               5-40 KB   search inside one store
+    getMenuItemV1                    ~5 KB     options of one dish
+    address / suggestions / popular  ~1-5 KB
+Proxy lines are used stickily (warm TLS connection, no new CONNECT/handshake per call) and rotated
+after `ROTATE_AFTER` calls, a refusal or the end of the sticky session.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import socket
+import time
+from collections import OrderedDict
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
+
+from curl_cffi.requests import AsyncSession
+
+from app import parsers as P
+from app import refs
+from app.config import Settings
+from app.proxy_pool import ProxyPool, line_label
+from app.traffic_log import log_traffic
+
+
+logger = logging.getLogger(__name__)
+
+SITE = "https://www.ubereats.com"
+ROTATE_AFTER = 40
+LIGHT_REST = 30.0
+
+# sortAndFilters ids. The same in every market checked (US, GB, JP by omkarcloud; FR here).
+_SORT = "1c7cf7ef-730f-431f-9072-26bc39f7c021"
+_SORTS = {"recommended": "3c7cf7ef-730f-431f-9072-26bc39f7c022", "rating": "5991d63c-4d42-46bc-8301-ce224557e615",
+          "eta": "5c7cf7ef-730f-431f-9072-26bc39f7c024"}
+_RATING = "b19c8978-203c-4a89-a23e-e4842febe4ff"
+_RATINGS = {3.0: "80635370-646d-11ee-9e1f-9dde45bcea83", 3.5: "334823d0-646e-11ee-a308-016b4994ba14",
+            4.0: "2c7cf7ef-730f-431f-9072-26bc39f7c042", 4.5: "2c7cf7ef-730f-431f-9072-26bc39f7c043",
+            5.0: "5ac23040-646e-11ee-b477-a9228312172d"}
+_PRICE = "2c7cf7ef-730f-431f-9072-46bc39f7c021"
+_PRICES = {1: "2c7cf7ef-730f-431f-9072-26bc39f7c032", 2: "2c7cf7ef-730f-431f-9072-26bc39f7c033",
+           3: "2c7cf7ef-730f-431f-9072-26bc39f7c034", 4: "2c7cf7ef-730f-431f-9072-26bc39f7c035"}
+_DEALS = ("33e0f7cc-8927-4dac-a92e-19a296aab097", "g996476c-2b1b-4db2-b40a-13d43cb117dc")
+_TOP = ("f844706c-2b1b-4db2-b40a-13d43cb338da", "12ce1932-1878-4e2e-80d0-5760c095c641")
+_VERTICALS = {"all": "ALL", "restaurants": "RESTAURANTS", "grocery": "SHOP", "alcohol": "ALCOHOL"}
+_NOT_FOUND = ("invalid_uuid", "store not found", "not_found", "invalid store uuid", "item not found")
+
+
+class UberEatsError(RuntimeError):
+    def __init__(self, message: str, *, code: str = "upstream_error", status: int = 502, retry_after: int | None = None):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.retry_after = retry_after
+
+
+class _Blocked(Exception):
+    """The exit IP was refused (403/429/HTML/reCAPTCHA)."""
+
+
+class _Transient(Exception):
+    """Network / proxy / 5xx failure: retried on another line."""
+
+
+def _point_key(point: dict | None) -> tuple | None:
+    if not point:
+        return None
+    return round(float(point["latitude"]), 4), round(float(point["longitude"]), 4)
+
+
+def _km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    lat1, lng1, lat2, lng2 = map(math.radians, (*a, *b))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lng2 - lng1) / 2) ** 2
+    return round(6371.0 * 2 * math.asin(math.sqrt(h)), 2)
+
+
+def _public(item: dict[str, Any], *, description: bool = True, image: bool = False) -> dict[str, Any]:
+    out = {k: v for k, v in item.items() if not k.startswith("_")}
+    if not description:
+        out.pop("description", None)
+    if not image:
+        out.pop("image", None)
+        out.pop("images", None)
+    return out
+
+
+class UberEatsClient:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.locale = settings.locale.lower()
+        self._pool = ProxyPool(settings.proxy_lines(), min_gap=settings.proxy_line_gap, rest=settings.proxy_rest,
+                               sticky_ttl=settings.proxy_sticky_ttl, max_wait=settings.proxy_max_wait)
+        self._direct: AsyncSession | None = None
+        self._sessions: dict[str, AsyncSession] = {}
+        self._line: str | None = None
+        self._line_uses = 0
+        self._line_lock = asyncio.Lock()
+        self._proxy_until = 0.0
+        self._dns: dict[str, tuple[float, str]] = {}
+        self._slots = asyncio.Semaphore(settings.max_concurrency)
+        self._cache: OrderedDict[tuple, tuple[float, Any]] = OrderedDict()
+        self._stores: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+        self._pending: dict[tuple, asyncio.Task] = {}
+        # Locations learnt from any answer, so later calls need no extra request.
+        self._item_paths: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+        self._store_points: OrderedDict[str, tuple[float, float]] = OrderedDict()
+        self._aisle_modes: dict[str, bool] = {}
+        self._traffic = {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "cache_hits": 0, "line_switches": 0, "blocked": 0}
+        self._last_success_at: str | None = None
+        self._last_error: str | None = None
+
+    # ---- lifecycle -------------------------------------------------------------------------
+
+    async def start(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        for task in list(self._pending.values()):
+            task.cancel()
+        sessions = list(self._sessions.values()) + ([self._direct] if self._direct else [])
+        self._sessions.clear()
+        self._direct = None
+        for session in sessions:
+            try:
+                await session.close()
+            except Exception:
+                pass
+
+    def health_status(self) -> dict[str, Any]:
+        return {
+            "status": "up",
+            "locale": self.locale,
+            "proxy_mode": "always" if self.settings.proxy_always else ("fallback" if self._pool else "direct"),
+            "last_success_at": self._last_success_at,
+            "last_error": self._last_error,
+            "cached_stores": len(self._stores),
+            "traffic": dict(self._traffic),
+            "proxy_pool": self._pool.stats(),
+        }
+
+    # ---- transport -------------------------------------------------------------------------
+
+    def _new_session(self, proxy: str | None) -> AsyncSession:
+        # discard_cookies: the site pins filters and dining mode to its cookies; each call sends its own.
+        return AsyncSession(impersonate="chrome", proxy=proxy, max_clients=4, discard_cookies=True,
+                            timeout=(self.settings.connect_timeout, self.settings.timeout))
+
+    async def _resolved(self, line: str) -> str:
+        """Proxy URL with its host replaced by a cached IPv4: no DNS lookup on the hot path."""
+        parts = urlsplit(line)
+        host = parts.hostname
+        if not host or not self.settings.proxy_dns_ttl or host.replace(".", "").isdigit():
+            return line
+        cached = self._dns.get(host)
+        if cached and cached[0] > time.monotonic():
+            ip = cached[1]
+        else:
+            try:
+                infos = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+                    host, parts.port or 80, family=socket.AF_INET, type=socket.SOCK_STREAM), timeout=4)
+                ip = infos[0][4][0]
+                self._dns[host] = (time.monotonic() + self.settings.proxy_dns_ttl, ip)
+            except Exception:
+                if not cached:
+                    return line
+                ip = cached[1]  # stale beats a failing resolver
+        netloc = parts.netloc.rsplit("@", 1)
+        hostport = f"{ip}:{parts.port}" if parts.port else ip
+        return urlunsplit(parts._replace(netloc=f"{netloc[0]}@{hostport}" if len(netloc) == 2 else hostport))
+
+    def _use_proxy(self) -> bool:
+        return self.settings.proxy_always or (bool(self._pool) and time.monotonic() < self._proxy_until)
+
+    async def _pick(self) -> tuple[AsyncSession, str | None]:
+        if not self._use_proxy():
+            if self._direct is None:
+                self._direct = self._new_session(None)
+            return self._direct, None
+        if not self._pool:
+            raise UberEatsError("UBEREATS_PROXY_ALWAYS est actif mais aucun proxy n'est configuré.", code="no_proxy", status=503)
+        async with self._line_lock:
+            line = self._line
+            if line is not None and (self._line_uses >= ROTATE_AFTER or self._pool.session_expired(line)):
+                self._drop_session(line)
+                line = None
+            if line is None:
+                line, wait = self._pool.acquire()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self._line, self._line_uses = line, 0
+                self._traffic["line_switches"] += 1
+            self._line_uses += 1
+            session = self._sessions.get(line)
+            if session is None:
+                session = self._sessions[line] = self._new_session(await self._resolved(line))
+        return session, line
+
+    def _drop_session(self, line: str | None) -> None:
+        session = self._sessions.pop(line, None) if line else None
+        if line and self._line == line:
+            self._line = None
+        if session is not None:
+            loop = asyncio.get_running_loop()
+            loop.call_later(30, lambda: loop.create_task(session.close()))
+
+    def _refused(self, line: str | None) -> None:
+        self._traffic["blocked"] += 1
+        if line is None:
+            if self._pool:
+                if time.monotonic() >= self._proxy_until:
+                    logger.warning("ubereats: direct IP refused, proxy pool for %.0f s", self.settings.proxy_cooldown)
+                self._proxy_until = time.monotonic() + self.settings.proxy_cooldown
+            return
+        self._pool.rest(line)
+        self._drop_session(line)
+        logger.warning("ubereats: %s refused, line rested (%s)", line_label(line), self._pool.stats())
+
+    async def _post(self, name: str, body: dict, point: dict | None, pickup: bool, kind: str) -> Any:
+        url = f"{SITE}/_p/api/{name}?localeCode={self.locale}"
+        headers = {
+            "accept": "*/*",
+            "accept-language": self.settings.accept_language,
+            "content-type": "application/json",
+            "origin": SITE,
+            "referer": f"{SITE}/{self.locale}/",
+            "x-csrf-token": "x",
+        }
+        cookies = []
+        if point:
+            cookies.append("uev2.loc=" + quote(json.dumps({"latitude": point["latitude"], "longitude": point["longitude"]},
+                                                          separators=(",", ":"))))
+        if pickup:
+            cookies.append("uev2.diningMode=PICKUP")
+        if cookies:
+            headers["cookie"] = "; ".join(cookies)
+        payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+
+        session, line = await self._pick()
+        started = time.monotonic()
+        via = line_label(line)
+        try:
+            async with self._slots:
+                response = await session.post(url, data=payload, headers=headers)
+        except Exception as exc:  # curl / proxy / timeout
+            log_traffic("ubereats", kind, "error", 0, via=via, ms=(time.monotonic() - started) * 1000)
+            if line:
+                self._pool.rest(line, LIGHT_REST)
+                self._drop_session(line)
+            raise _Transient(f"{type(exc).__name__}: {str(exc)[:120]}") from None
+        # Body (still compressed) + headers: what the proxy bills, minus the TLS/CONNECT overhead.
+        wire = int(getattr(response, "response_size", 0) or getattr(response, "download_size", 0) or 0)
+        raw = response.content or b""
+        self._traffic["requests"] += 1
+        self._traffic["wire_bytes"] += wire
+        self._traffic["uncompressed"] += len(raw)
+        log_traffic("ubereats", kind, response.status_code, wire, enc=response.headers.get("content-encoding"), via=via,
+                    ms=(time.monotonic() - started) * 1000)
+        status = response.status_code
+        if status in (403, 429):
+            self._refused(line)
+            raise _Blocked(f"HTTP {status}")
+        if not raw.lstrip().startswith(b"{"):
+            if status >= 500:
+                raise _Transient(f"HTTP {status}")
+            self._refused(line)
+            raise _Blocked("HTML au lieu de JSON")
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise _Transient("JSON illisible") from None
+        if not isinstance(data, dict):
+            raise _Transient("réponse inattendue")
+        if as_bot := P.as_dict(P.as_dict(data.get("metadata")).get("botdefense")):
+            if as_bot.get("state"):
+                self._refused(line)
+                raise _Blocked("reCAPTCHA")
+        if line:
+            self._pool.ok(line)
+        if data.get("status") != "success":
+            failure = P.as_dict(data.get("data"))
+            message, code = str(failure.get("message") or "").strip(), str(failure.get("code") or "")
+            if status == 404 and b"ERR_MISSING_HANDLER" in raw:
+                raise UberEatsError(f"L'appel {name} n'existe plus chez Uber Eats.", code="upstream_changed", status=502)
+            if code == "404" or any(m in message.lower() for m in _NOT_FOUND):
+                raise UberEatsError(message or "Introuvable.", code="not_found", status=404)
+            if code in ("400", "422"):
+                raise UberEatsError(f"Uber Eats a refusé la requête : {message or code}.", code="upstream_rejected", status=422)
+            if status >= 500 or code.startswith("5"):
+                raise _Transient(f"{name}: {message[:120] or code}")
+            raise UberEatsError(f"Échec Uber Eats ({name}) : {message[:200] or code or 'inconnu'}.", code="upstream_error", status=502)
+        return data.get("data")
+
+    async def rpc(self, name: str, body: dict, *, point: dict | None = None, pickup: bool = False, kind: str = "other") -> Any:
+        last = ""
+        blocked = 0
+        for _ in range(self.settings.max_attempts):
+            try:
+                return await self._post(name, body, point, pickup, kind)
+            except _Blocked as exc:
+                blocked += 1
+                last = str(exc)
+            except _Transient as exc:
+                last = str(exc)
+        self._last_error = f"{name}: {last}"
+        if blocked == self.settings.max_attempts:
+            raise UberEatsError("Uber Eats bloque les adresses IP utilisées (anti-robot). Réessayer plus tard.",
+                                code="blocked", status=503, retry_after=60)
+        raise UberEatsError(f"Uber Eats ne répond pas ({last}).", code="upstream_unavailable", status=502, retry_after=5)
+
+    # ---- cache -------------------------------------------------------------------------------
+
+    async def _cached(self, key: tuple, ttl: float, loader, *, kind: str, force: bool = False):
+        use_cache = self.settings.cache_enabled and ttl > 0
+        if use_cache and not force:
+            hit = self._cache.get(key)
+            if hit and hit[0] > time.monotonic():
+                self._cache.move_to_end(key)
+                self._traffic["cache_hits"] += 1
+                log_traffic("ubereats", kind, "cache", 0)
+                return hit[1]
+        if key not in self._pending:
+            if len(self._pending) >= self.settings.max_pending:
+                raise UberEatsError("Trop de requêtes Uber Eats en cours.", code="busy", status=503, retry_after=2)
+
+            async def load():
+                try:
+                    result = await loader()
+                except UberEatsError as exc:
+                    if exc.status >= 500:
+                        self._last_error = exc.code
+                    raise
+                finally:
+                    self._pending.pop(key, None)
+                self._last_success_at = datetime.now(UTC).isoformat(timespec="seconds")
+                if use_cache:
+                    self._cache[key] = (time.monotonic() + ttl, result)
+                    self._cache.move_to_end(key)
+                    while len(self._cache) > self.settings.cache_max_entries:
+                        self._cache.popitem(last=False)
+                return result
+
+            task = self._pending[key] = asyncio.create_task(load())
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(self._pending[key])
+
+    async def guard(self, work):
+        """Bound one API call (retries and fan-out included) by the configured deadline."""
+        try:
+            async with asyncio.timeout(self.settings.deadline):
+                return await work
+        except TimeoutError:
+            self._last_error = "upstream_timeout"
+            raise UberEatsError("Délai maximal dépassé en interrogeant Uber Eats.", code="upstream_timeout", status=504,
+                                retry_after=5) from None
+
+    # ---- memory of ids ---------------------------------------------------------------------
+
+    def _remember_items(self, store_id: str, items) -> None:
+        for item in items:
+            if item.get("id") and item.get("_section") and item.get("_subsection"):
+                key = (store_id, item["id"])
+                self._item_paths[key] = (item["_section"], item["_subsection"])
+                self._item_paths.move_to_end(key)
+        while len(self._item_paths) > 50000:
+            self._item_paths.popitem(last=False)
+
+    def _remember_point(self, store_id: str | None, lat: float | None, lng: float | None) -> None:
+        if store_id and lat is not None and lng is not None:
+            self._store_points[store_id] = (lat, lng)
+            self._store_points.move_to_end(store_id)
+            while len(self._store_points) > 20000:
+                self._store_points.popitem(last=False)
+
+    # ---- addresses ---------------------------------------------------------------------------
+
+    async def addresses(self, *, query: str, limit: int = 5) -> dict[str, Any]:
+        async def load():
+            return await self.rpc("mapsSearchV1", {"query": query}, kind="address") or []
+
+        rows = await self._cached(("maps", P.fold(query).strip()), self.settings.address_ttl, load, kind="address")
+        candidates = [P.address_candidate(r) for r in rows if isinstance(r, dict) and r.get("id")][:limit]
+        return {"query": query, "count": len(candidates), "addresses": [{k: v for k, v in c.items() if k != "provider"} for c in candidates]}
+
+    async def resolve(self, address: str) -> tuple[dict, dict[str, Any]]:
+        """Text address or 'lat,lng' -> (delivery point, public location)."""
+        try:
+            latlng = refs.parse_latlng(address)
+        except refs.RefError as exc:
+            raise UberEatsError(str(exc), code="invalid_address", status=422) from None
+        if latlng:
+            point = {"latitude": latlng[0], "longitude": latlng[1]}
+            return point, {"latitude": latlng[0], "longitude": latlng[1]}
+
+        async def load():
+            rows = await self.rpc("mapsSearchV1", {"query": address}, kind="address") or []
+            hit = next((r for r in rows if isinstance(r, dict) and r.get("id")), None)
+            if hit is None:
+                raise UberEatsError(f"Adresse introuvable : « {address} ».", code="address_not_found", status=404)
+            data = await self.rpc("getDeliveryLocationV1", {"placeId": hit["id"], "provider": hit.get("provider") or "google_places",
+                                                            "source": "manual_auto_complete"}, kind="address")
+            location = P.resolved_location(data or {})
+            if location["latitude"] is None or location["longitude"] is None:
+                raise UberEatsError(f"Adresse introuvable : « {address} ».", code="address_not_found", status=404)
+            return location
+
+        location = await self._cached(("address", P.fold(address).strip()), self.settings.address_ttl, load, kind="address")
+        point = {"latitude": location["latitude"], "longitude": location["longitude"]}
+        return point, {k: v for k, v in location.items() if k != "query" and v is not None}
+
+    # ---- stores around an address -----------------------------------------------------------
+
+    @staticmethod
+    def _filters(sort: str, min_rating: float | None, price_levels: list[int] | None, offers: bool, top_rated: bool,
+                 *, always_sort: bool) -> list[dict]:
+        out = []
+
+        def add(uuid: str, *options: str) -> None:
+            out.append({"uuid": uuid, "options": [{"uuid": o} for o in options]})
+
+        if sort != "recommended" or always_sort:
+            add(_SORT, _SORTS[sort])
+        if min_rating is not None:
+            add(_RATING, _RATINGS[float(min_rating)])
+        if price_levels:
+            add(_PRICE, *[_PRICES[p] for p in sorted(set(price_levels))])
+        if offers:
+            add(*_DEALS)
+        if top_rated:
+            add(*_TOP)
+        return out
+
+    def _cards(self, feed: dict, *, open_only: bool, include_image: bool, include_coordinates: bool,
+               origin: tuple[float, float] | None) -> list[dict[str, Any]]:
+        cards = []
+        for card in P.feed_cards(feed, self.locale):
+            self._remember_point(card["id"], card.get("latitude"), card.get("longitude"))
+            if open_only and not card["is_open"]:
+                continue
+            if card.get("distance_km") is None and origin and card.get("latitude") is not None:
+                card["distance_km"] = _km(origin, (card["latitude"], card["longitude"]))
+            if not include_image:
+                card.pop("image", None)
+            if not include_coordinates:
+                card.pop("latitude", None)
+                card.pop("longitude", None)
+            cards.append(card)
+        return cards
+
+    async def _feed(self, rpc_name: str, body: dict, point: dict, pickup: bool, kind: str) -> dict:
+        key = (rpc_name, json.dumps(body, sort_keys=True), _point_key(point), pickup)
+
+        async def load():
+            return await self.rpc(rpc_name, body, point=point, pickup=pickup, kind=kind) or {}
+
+        return await self._cached(key, self.settings.search_ttl, load, kind=kind)
+
+    async def search(self, *, query: str, address: str, vertical: str = "all", sort: str = "recommended",
+                     min_rating: float | None = None, price_levels: list[int] | None = None, offers: bool = False,
+                     top_rated: bool = False, pickup: bool = False, open_only: bool = False, limit: int = 20,
+                     offset: int = 0, include_items: bool = True, include_image: bool = False,
+                     include_coordinates: bool = False) -> dict[str, Any]:
+        point, location = await self.resolve(address)
+        origin = (point["latitude"], point["longitude"])
+        filters = self._filters(sort, min_rating, price_levels, offers, top_rated, always_sort=False)
+        cards: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        matched: dict[str, list[dict[str, Any]]] = {}
+        page_offset: int | None = offset
+        next_offset = None
+        for page in range(2):
+            # Headers ("Meilleur résultat", "Autres lieux") take page slots: ask a little more than needed.
+            size = min(80, max(limit - len(cards), 1) + (1 if page == 0 else 3))
+            body = {"userQuery": query, "sortAndFilters": filters, "vertical": _VERTICALS[vertical],
+                    "searchSource": "SEARCH_SUGGESTION", "displayType": "SEARCH_RESULTS", "searchType": "GLOBAL_SEARCH",
+                    "keyName": "", "cacheKey": "", "recaptchaToken": "", "date": "", "startTime": 0, "endTime": 0,
+                    "pageInfo": {"offset": page_offset, "pageSize": size}}
+            feed = await self._feed("getSearchFeedV1", body, point, pickup, "search")
+            for card in self._cards(feed, open_only=open_only, include_image=include_image,
+                                    include_coordinates=include_coordinates, origin=origin):
+                if card["id"] not in seen:
+                    seen.add(card["id"])
+                    cards.append(card)
+            if include_items:
+                matched.update(self._matched_items(feed))
+            meta = P.as_dict(feed.get("meta"))
+            has_more = bool(meta.get("hasMore")) and bool(P.as_list(feed.get("feedItems")))
+            next_offset = to_offset(meta) if has_more else None
+            if len(cards) >= limit or next_offset is None or next_offset <= (page_offset or 0):
+                break
+            page_offset = next_offset
+        cards = cards[:limit]
+        for card in cards:
+            if matched.get(card["id"]):
+                card["items"] = [_public(i, description=False, image=include_image) for i in matched[card["id"]]]
+        return {"query": query, "location": location, "count": len(cards), "next_offset": next_offset, "stores": cards}
+
+    def _matched_items(self, feed: dict) -> dict[str, list[dict[str, Any]]]:
+        """Products the site matched inside each store (grocery/alcohol search: MINI_STORE_WITH_ITEMS)."""
+        out: dict[str, list[dict[str, Any]]] = {}
+        for row in P.as_list(P.as_dict(feed).get("feedItems")):
+            mini = P.as_dict(P.as_dict(row).get("miniStoreWithItems"))
+            store_id = P.text(P.as_dict(mini.get("store")).get("storeUuid"))
+            if not store_id:
+                continue
+            catalog = {P.text(c.get("uuid")): c for c in P.as_list(P.as_dict(mini.get("standardItemsPayload")).get("catalogItems"))
+                       if isinstance(c, dict)}
+            items = []
+            for shown in P.as_list(mini.get("items")):
+                shown = P.as_dict(shown)
+                item_id = P.text(shown.get("uuid"))
+                if not item_id:
+                    continue
+                full = P.catalog_item(catalog.get(item_id) or {"uuid": item_id})
+                full["name"] = full["name"] or P.text(shown.get("title"))
+                if full["price"] is None:
+                    full["price"] = next((P.to_float(P.text(s)) for s in P.as_list(shown.get("subtitles")) if P.to_float(P.text(s)) is not None), None)
+                full.pop("category", None)
+                items.append(full)
+            self._remember_items(store_id, items)
+            out[store_id] = items
+        return out
+
+    async def stores(self, *, address: str, sort: str = "recommended", min_rating: float | None = None,
+                     price_levels: list[int] | None = None, offers: bool = False, top_rated: bool = False,
+                     pickup: bool = False, open_only: bool = False, limit: int = 30, offset: int = 0,
+                     include_image: bool = False, include_coordinates: bool = False) -> dict[str, Any]:
+        point, location = await self.resolve(address)
+        # An explicit sort turns the 450 KB home feed (carousels) into a plain ~33 KB store list.
+        body = {"userQuery": "", "sortAndFilters": self._filters(sort, min_rating, price_levels, offers, top_rated, always_sort=True),
+                "pageInfo": {"offset": offset, "pageSize": limit}}
+        feed = await self._feed("getFeedV1", body, point, pickup, "feed")
+        cards = self._cards(feed, open_only=open_only, include_image=include_image,
+                            include_coordinates=include_coordinates, origin=(point["latitude"], point["longitude"]))
+        meta = P.as_dict(feed.get("meta"))
+        has_more = bool(meta.get("hasMore")) and bool(P.as_list(feed.get("feedItems")))
+        return {"location": location, "count": len(cards), "next_offset": to_offset(meta) if has_more else None,
+                "stores": cards[:limit]}
+
+    async def categories(self, *, address: str) -> dict[str, Any]:
+        point, location = await self.resolve(address)
+
+        async def load():
+            return P.popular(await self.rpc("getSearchHomeV2", {"dropPastOrders": True}, point=point, kind="home") or {})
+
+        data = await self._cached(("home", _point_key(point)), self.settings.categories_ttl, load, kind="home")
+        return {"location": location, **data}
+
+    async def suggestions(self, *, query: str, address: str) -> dict[str, Any]:
+        point, location = await self.resolve(address)
+
+        async def load():
+            rows = await self.rpc("getSearchSuggestionsV1", {"userQuery": query, "date": "", "startTime": 0, "endTime": 0,
+                                                             "vertical": "ALL"}, point=point, kind="suggest") or []
+            return P.suggestions(rows, self.locale)
+
+        rows = await self._cached(("suggest", P.fold(query), _point_key(point)), self.settings.suggest_ttl, load, kind="suggest")
+        return {"query": query, "count": len(rows), "suggestions": rows}
+
+    # ---- one store ---------------------------------------------------------------------------
+
+    @staticmethod
+    def _store_id(value: str) -> str:
+        try:
+            return refs.parse_store(value)
+        except refs.RefError as exc:
+            raise UberEatsError(str(exc), code="invalid_store", status=422) from None
+
+    async def _bundle(self, store_id: str, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        hit = self._stores.get(store_id)
+        if hit and hit[0] > now and not force and self.settings.cache_enabled:
+            self._stores.move_to_end(store_id)
+            self._traffic["cache_hits"] += 1
+            log_traffic("ubereats", "store", "cache", 0)
+            return hit[1]
+
+        async def load():
+            body = {"storeUuid": store_id, "diningMode": "DELIVERY", "time": {"asap": True}, "cbType": "EATER_ENDORSED"}
+            try:
+                data = await self.rpc("getStoreV1", body, kind="store")
+            except UberEatsError as exc:
+                if exc.code in ("not_found", "upstream_rejected"):
+                    raise UberEatsError("Magasin introuvable sur Uber Eats.", code="store_not_found", status=404) from None
+                raise
+            if not isinstance(data, dict) or not data.get("uuid"):
+                raise UberEatsError("Magasin introuvable sur Uber Eats.", code="store_not_found", status=404)
+            bundle = P.store_bundle(data, self.locale)
+            self._remember_items(store_id, bundle["items"].values())
+            details = bundle["details"]
+            self._remember_point(store_id, details.get("latitude"), details.get("longitude"))
+            if self.settings.cache_enabled and self.settings.store_ttl:
+                self._stores[store_id] = (time.monotonic() + self.settings.store_ttl, bundle)
+                self._stores.move_to_end(store_id)
+                while len(self._stores) > self.settings.store_cache_max_entries:
+                    self._stores.popitem(last=False)
+            return bundle
+
+        # Uncached in the generic cache (the store LRU holds it); _cached still merges simultaneous loads.
+        return await self._cached(("store", store_id, now if force else 0), 0, load, kind="store")
+
+    async def store(self, *, store: str, address: str | None = None, include_hours: bool = True,
+                    include_image: bool = False, fresh: bool = False) -> dict[str, Any]:
+        store_id = self._store_id(store)
+        origin = None
+        if address:
+            point, _ = await self.resolve(address)
+            origin = (point["latitude"], point["longitude"])
+        bundle = await self._bundle(store_id, force=fresh)
+        details = dict(bundle["details"])
+        if origin and details.get("latitude") is not None:
+            details["distance_km"] = _km(origin, (details["latitude"], details["longitude"]))
+        if not include_hours:
+            details.pop("hours", None)
+        if not include_image:
+            details.pop("image", None)
+        categories = [{k: v for k, v in c.items() if not k.startswith("_")} for c in bundle["categories"]]
+        out = {**details, "item_count": len(bundle["items"])}
+        if bundle["is_grocery"]:
+            out["aisles"] = bundle["aisles"]
+            out["storefront"] = categories
+            out["catalog_note"] = ("Supermarché : seuls les rayons mis en avant sont chargés ici. Utiliser /store/items "
+                                   "avec category=<rayon> pour parcourir un rayon, ou query pour chercher un produit.")
+        else:
+            out["categories"] = categories
+        return out
+
+    def _find_category(self, rows: list[dict], wanted: str) -> dict | None:
+        wanted_fold = P.fold(wanted).strip()
+        for row in rows:
+            if row.get("id") and row["id"].lower() == wanted_fold:
+                return row
+        exact = [r for r in rows if P.fold(r.get("name")).strip() == wanted_fold]
+        if exact:
+            return exact[0]
+        partial = [r for r in rows if wanted_fold and wanted_fold in P.fold(r.get("name"))]
+        if partial:
+            return partial[0]
+        # Word prefixes, plural-tolerant: "boisson" -> "Boissons 🥤", "menu enfant" -> "Menus Enfant 🎈".
+        wanted_terms = [t.rstrip("s") for t in P.terms(wanted)]
+        for row in rows:
+            name_terms = [t.rstrip("s") for t in P.terms(row.get("name"))]
+            if wanted_terms and all(any(n.startswith(t) for n in name_terms) for t in wanted_terms):
+                return row
+        return None
+
+    @staticmethod
+    def _names(rows: list[dict]) -> str:
+        names = [r["name"] for r in rows if r.get("name")]
+        return " | ".join(names[:50]) + (" | …" if len(names) > 50 else "")
+
+    async def _instore(self, store_id: str, query: str, point: dict | None, *, grocery: bool) -> list[dict[str, Any]]:
+        async def load():
+            body = {"diningMode": "DELIVERY", "sectionUUIDs": None, "storeUUIDs": [store_id], "userQuery": query,
+                    "isGrocery": grocery, "entrypointContext": "IN_STORE_SEARCH"}
+            data = await self.rpc("getInStoreSearchV1", body, point=point, kind="instore") or {}
+            items, seen = [], set()
+            for sections in P.as_dict(data.get("catalogSectionsMap")).values():
+                for group in P.catalog_groups(sections):
+                    for item in group["items"]:
+                        if item["id"] not in seen:
+                            seen.add(item["id"])
+                            items.append(item)
+            self._remember_items(store_id, items)
+            return items
+
+        return await self._cached(("instore", store_id, P.fold(query).strip()), self.settings.catalog_ttl, load, kind="instore")
+
+    async def _store_point(self, store_id: str) -> dict:
+        known = self._store_points.get(store_id)
+        if known is None:
+            details = (await self._bundle(store_id))["details"]
+            known = (details["latitude"], details["longitude"])
+        return {"latitude": known[0], "longitude": known[1]}
+
+    async def _aisle(self, store_id: str, aisle_id: str, subcategory_id: str | None, wanted: int) -> tuple[list[dict], list[dict], bool]:
+        """Walk a grocery aisle's pages (cached) until `wanted` products or the end; (items, sub-aisles, has_more)."""
+        items: list[dict] = []
+        seen: set[str] = set()
+        subs: list[dict] = []
+        upstream_offset: int | None = 0
+        for _ in range(6):
+            async def load(upstream_offset=upstream_offset):
+                # Depending on the store, an aisle answers only with sectionTypes=COLLECTION or only without it;
+                # the wrong guess is a ~0.6 KB empty state, and the right one is remembered per store.
+                known = self._aisle_modes.get(store_id)
+                modes = [known] if known is not None else [True, False]
+                if known is not None:
+                    modes.append(not known)
+                page = None
+                for collection in modes:
+                    filters = {"storeUuid": store_id, "sectionUuids": [aisle_id],
+                               "subsectionUuids": [subcategory_id] if subcategory_id else None,
+                               "shouldReturnSegmentedControlData": True}
+                    if collection:
+                        filters["sectionTypes"] = ["COLLECTION"]
+                    body = {"storeFilters": filters, "pagingInfo": {"enabled": True, "offset": upstream_offset},
+                            "sortAndFilters": None, "source": "NV_L2_CATALOG"}
+                    data = await self.rpc("getCatalogPresentationV2", body, point=await self._store_point(store_id),
+                                          kind="catalog") or {}
+                    page = {"groups": P.catalog_groups(data.get("catalog")), "subs": P.subcategories(data),
+                            "paging": P.as_dict(data.get("pagingInfo"))}
+                    if page["groups"] or upstream_offset:
+                        self._aisle_modes[store_id] = collection
+                        break
+                return page
+
+            page = await self._cached(("aisle", store_id, aisle_id, subcategory_id, upstream_offset), self.settings.catalog_ttl,
+                                      load, kind="catalog")
+            subs = subs or page["subs"]
+            # Sub-aisle shelves come first and repeat products of the aisle's own list: the first sighting wins,
+            # so a product keeps its precise sub-aisle as category.
+            for group in page["groups"]:
+                for item in group["items"]:
+                    if item["id"] not in seen:
+                        seen.add(item["id"])
+                        items.append(item)
+            self._remember_items(store_id, items)
+            paging = page["paging"]
+            more = bool(paging.get("hasMore")) and bool(page["groups"])
+            if not more:
+                return items, subs, False
+            if len(items) >= wanted:
+                return items, subs, True
+            upstream_offset = P.to_int(paging.get("offset"))
+            if upstream_offset is None:
+                return items, subs, False
+        return items, subs, True
+
+    async def store_items(self, *, store: str, category: str | None = None, subcategory: str | None = None,
+                          query: str | None = None, address: str | None = None, price_min: float | None = None,
+                          price_max: float | None = None, available_only: bool = False, sort: str = "menu",
+                          limit: int = 30, offset: int = 0, include_description: bool = True,
+                          include_image: bool = False) -> dict[str, Any]:
+        store_id = self._store_id(store)
+        bundle = self._stores.get(store_id, (0, None))[1]
+        header: dict[str, Any] = {"id": store_id}
+        out: dict[str, Any] = {}
+        has_more_upstream = False
+
+        if query:
+            point = (await self.resolve(address))[0] if address else await self._store_point(store_id)
+            grocery = bool(bundle and bundle["is_grocery"])
+            items = await self._instore(store_id, query, point, grocery=grocery)
+            wanted = set(P.terms(query))
+            # The site's search is loose (descriptions, synonyms): items naming every term come first.
+            items = sorted(items, key=lambda i: 0 if wanted <= set(P.terms(i["name"])) else 1)
+            out["query"] = query
+            bundle = self._stores.get(store_id, (0, bundle))[1]
+        else:
+            bundle = await self._bundle(store_id)
+            if category and bundle["is_grocery"]:
+                aisle = self._find_category(bundle["aisles"] + [c for c in bundle["categories"] if c.get("id")], category)
+                if aisle is None:
+                    raise UberEatsError(f"Rayon introuvable : « {category} ». Rayons : {self._names(bundle['aisles'])}.",
+                                        code="category_not_found", status=404)
+                sub_id = None
+                if subcategory:
+                    _, subs, _ = await self._aisle(store_id, aisle["id"], None, 1)
+                    sub = self._find_category(subs, subcategory)
+                    if sub is None:
+                        raise UberEatsError(f"Sous-rayon introuvable : « {subcategory} ». Sous-rayons : {self._names(subs)}.",
+                                            code="category_not_found", status=404)
+                    sub_id = sub["id"]
+                    out["subcategory"] = sub
+                items, subs, has_more_upstream = await self._aisle(store_id, aisle["id"], sub_id, offset + limit)
+                out["category"] = {"id": aisle["id"], "name": aisle["name"]}
+                if subs and not sub_id:
+                    out["subcategories"] = subs
+            elif category:
+                found = self._find_category(bundle["categories"], category)
+                if found is None:
+                    raise UberEatsError(f"Catégorie introuvable : « {category} ». Catégories : {self._names(bundle['categories'])}.",
+                                        code="category_not_found", status=404)
+                items = [bundle["items"][i] for i in found["_items"] if i in bundle["items"]]
+                items = [{**i, "category": found["name"]} for i in items]
+                out["category"] = {"id": found["id"], "name": found["name"]}
+            else:
+                items = list(bundle["items"].values())
+
+        if bundle:
+            header.update(name=bundle["details"].get("name"), url=bundle["details"].get("url"))
+        else:
+            header["url"] = refs.store_link(store_id, None, self.locale)
+        if price_min is not None:
+            items = [i for i in items if i.get("price") is not None and i["price"] >= price_min]
+        if price_max is not None:
+            items = [i for i in items if i.get("price") is not None and i["price"] <= price_max]
+        if available_only:
+            items = [i for i in items if not i.get("sold_out")]
+        if sort == "price_asc":
+            items = sorted(items, key=lambda i: (i.get("price") is None, i.get("price") or 0))
+        elif sort == "price_desc":
+            items = sorted(items, key=lambda i: (i.get("price") is None, -(i.get("price") or 0)))
+        total = len(items)
+        page = items[offset:offset + limit]
+        more = offset + limit < total or has_more_upstream
+        return {"store": header, **out, "total": total if not has_more_upstream else None, "count": len(page),
+                "next_offset": offset + len(page) if more and page else None,
+                "items": [_public(i, description=include_description, image=include_image) for i in page]}
+
+    async def item(self, *, item: str, store: str | None = None, include_image: bool = False) -> dict[str, Any]:
+        try:
+            ref = refs.parse_item(item)
+        except refs.RefError as exc:
+            raise UberEatsError(str(exc), code="invalid_item", status=422) from None
+        store_id = ref["store"] or (self._store_id(store) if store else None)
+        if not store_id:
+            raise UberEatsError("`store` est requis quand `item` est un id et non un lien.", code="invalid_item", status=422)
+        if ref["store"] and store and self._store_id(store) != ref["store"]:
+            raise UberEatsError("Le magasin ne correspond pas à celui du lien de l'article.", code="invalid_item", status=422)
+        item_id = ref["item"]
+        path = (ref["section"], ref["subsection"]) if ref["section"] else self._item_paths.get((store_id, item_id))
+        if path is None:
+            await self._bundle(store_id)
+            path = self._item_paths.get((store_id, item_id))
+        if path is None:
+            raise UberEatsError("Article absent de la carte chargée. Pour un produit de supermarché, passer par "
+                                "/store/items (rayon ou recherche) avant /store/item.", code="item_not_found", status=404)
+
+        async def load():
+            body = {"itemRequestType": "ITEM", "storeUuid": store_id, "sectionUuid": path[0], "subsectionUuid": path[1],
+                    "menuItemUuid": item_id, "cbType": "EATER_ENDORSED", "contextReferences": []}
+            try:
+                data = await self.rpc("getMenuItemV1", body, point=await self._store_point(store_id), kind="item")
+            except UberEatsError as exc:
+                if exc.code in ("not_found", "upstream_rejected"):
+                    raise UberEatsError("Article introuvable.", code="item_not_found", status=404) from None
+                raise
+            if not isinstance(data, dict) or not data.get("uuid"):
+                raise UberEatsError("Article introuvable.", code="item_not_found", status=404)
+            return P.item_details(data)
+
+        details = await self._cached(("item", store_id, item_id), self.settings.item_ttl, load, kind="item")
+        bundle = self._stores.get(store_id, (0, None))[1]
+        header = {"id": store_id, "name": bundle["details"]["name"], "url": bundle["details"]["url"]} if bundle else {"id": store_id}
+        public = _public(details, image=include_image)
+        public["url"] = refs.item_link(header.get("url") or refs.store_link(store_id, None, self.locale), path[0], path[1], item_id)
+        return {"store": header, "item": public}
+
+    # ---- dish / product across stores ---------------------------------------------------------
+
+    async def search_items(self, *, query: str, address: str, vertical: str = "all", stores: int = 5, per_store: int = 3,
+                           sort: str = "relevance", open_only: bool = True, pickup: bool = False,
+                           price_max: float | None = None, include_image: bool = False) -> dict[str, Any]:
+        """Find a dish/product in the stores the global search returns, with each store's own prices."""
+        point, location = await self.resolve(address)
+        body = {"userQuery": query, "sortAndFilters": [], "vertical": _VERTICALS[vertical], "searchSource": "SEARCH_SUGGESTION",
+                "displayType": "SEARCH_RESULTS", "searchType": "GLOBAL_SEARCH", "keyName": "", "cacheKey": "",
+                "recaptchaToken": "", "date": "", "startTime": 0, "endTime": 0, "pageInfo": {"offset": 0, "pageSize": min(80, stores * 3)}}
+        feed = await self._feed("getSearchFeedV1", body, point, pickup, "search")
+        origin = (point["latitude"], point["longitude"])
+        cards = self._cards(feed, open_only=open_only, include_image=False, include_coordinates=False, origin=origin)[:stores]
+        matched = self._matched_items(feed)
+        wanted = set(P.terms(query))
+
+        async def items_of(card: dict) -> list[dict]:
+            if matched.get(card["id"]):
+                return matched[card["id"]]
+            try:
+                return await self._instore(card["id"], query, point, grocery=vertical in ("grocery", "alcohol"))
+            except UberEatsError as exc:
+                if exc.status == 404:
+                    return []
+                raise
+
+        results = await asyncio.gather(*(items_of(card) for card in cards), return_exceptions=True)
+        rows, failures = [], 0
+        for card, found in zip(cards, results):
+            if isinstance(found, BaseException):
+                failures += 1
+                continue
+            ranked = sorted(found, key=lambda i: 0 if wanted <= set(P.terms(i["name"])) else 1)
+            if price_max is not None:
+                ranked = [i for i in ranked if i.get("price") is not None and i["price"] <= price_max]
+            store_ref = {k: card.get(k) for k in ("id", "name", "url", "rating", "eta_min", "eta_max", "distance_km", "is_open")}
+            for item in ranked[:per_store]:
+                row = _public(item, description=False, image=include_image)
+                row.pop("category", None)
+                rows.append({**row, "store": {k: v for k, v in store_ref.items() if v is not None}})
+        if sort == "price_asc":
+            rows.sort(key=lambda r: (r.get("price") is None, r.get("price") or 0))
+        if failures and not rows:
+            raise UberEatsError("Recherche dans les magasins impossible pour le moment.", code="upstream_unavailable",
+                                status=502, retry_after=5)
+        return {"query": query, "location": location, "stores_searched": len(cards), "failed_stores": failures or None,
+                "count": len(rows), "items": rows}
+
+
+def to_offset(meta: dict) -> int | None:
+    return P.to_int(meta.get("offset"))

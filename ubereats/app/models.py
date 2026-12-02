@@ -1,0 +1,355 @@
+from __future__ import annotations
+
+import re
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+ADDRESS_HELP = ("Adresse de livraison obligatoire : texte libre (« 10 rue de Rivoli, Paris ») ou coordonnées « lat,lng ». "
+                "Résolue une fois puis gardée en cache.")
+STORE_HELP = "Magasin : lien Uber Eats, id de 22 caractères du lien, ou uuid (champ `id` des résultats)."
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+# ---- query models --------------------------------------------------------------------------
+
+class AddressQuery(Strict):
+    query: str = Field(min_length=2, max_length=200, description="Adresse ou lieu à compléter, ex. « 12 rue Oberkampf Paris ».")
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class StoreFilters(Strict):
+    address: str = Field(min_length=2, max_length=200, description=ADDRESS_HELP)
+    sort: Literal["recommended", "rating", "eta"] = Field(default="recommended", description="recommended, rating (note) ou eta (livré au plus tôt).")
+    min_rating: float | None = Field(default=None, description="Note minimale : 3, 3.5, 4, 4.5 ou 5 (filtre Uber Eats).")
+    price_level: str | None = Field(default=None, max_length=20, description="Gamme de prix : 1 à 4 ou €, €€, €€€, €€€€ ; plusieurs séparées par des virgules.")
+    offers: bool = Field(default=False, description="Seulement les magasins avec une offre en cours (1 acheté = 1 offert, -30 %, etc.).")
+    top_rated: bool = Field(default=False, description="Seulement la sélection « Les mieux notés » d'Uber Eats.")
+    mode: Literal["delivery", "pickup"] = Field(default="delivery", description="delivery (livraison) ou pickup (à emporter).")
+    open_only: bool = Field(default=False, description="Écarte les magasins fermés de la page renvoyée (filtre local).")
+    offset: int = Field(default=0, ge=0, le=5000, description="Valeur `next_offset` de la page précédente.")
+    include_image: bool = False
+    include_coordinates: bool = Field(default=False, description="Ajoute latitude et longitude de chaque magasin.")
+
+    @field_validator("min_rating")
+    @classmethod
+    def _rating(cls, value: float | None) -> float | None:
+        if value is not None and value not in (3.0, 3.5, 4.0, 4.5, 5.0):
+            raise ValueError("min_rating doit valoir 3, 3.5, 4, 4.5 ou 5")
+        return value
+
+    @field_validator("price_level")
+    @classmethod
+    def _price(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        levels = parse_price_levels(value)
+        if not levels:
+            raise ValueError("price_level : 1 à 4 ou €..€€€€")
+        return ",".join(str(level) for level in levels)
+
+
+def parse_price_levels(value: str | None) -> list[int] | None:
+    if not value:
+        return None
+    levels = []
+    for part in re.split(r"[,;\s]+", value.strip()):
+        if not part:
+            continue
+        level = len(part) if set(part) <= {"€", "$"} else int(part) if part.isdigit() else 0
+        if not 1 <= level <= 4:
+            return None
+        levels.append(level)
+    return sorted(set(levels)) or None
+
+
+class SearchQuery(StoreFilters):
+    query: str = Field(min_length=1, max_length=100, description="Plat, cuisine, enseigne ou produit : « sushi », « McDonald's », « big mac », « lait ».")
+    vertical: Literal["all", "restaurants", "grocery", "alcohol"] = Field(
+        default="all", description="all, restaurants, grocery (courses) ou alcohol. grocery/alcohol renvoient aussi les produits trouvés dans chaque magasin.")
+    limit: int = Field(default=20, ge=1, le=80)
+    include_items: bool = Field(default=True, description="Produits trouvés dans chaque magasin quand Uber Eats les fournit (courses, alcool).")
+
+
+class StoresQuery(StoreFilters):
+    limit: int = Field(default=30, ge=1, le=80)
+
+
+class CategoriesQuery(Strict):
+    address: str = Field(min_length=2, max_length=200, description=ADDRESS_HELP)
+
+
+class SuggestionsQuery(Strict):
+    query: str = Field(min_length=1, max_length=100, description="Début de recherche, ex. « sush ».")
+    address: str = Field(min_length=2, max_length=200, description=ADDRESS_HELP)
+
+
+class StoreQuery(Strict):
+    store: str = Field(min_length=10, max_length=600, description=STORE_HELP)
+    address: str | None = Field(default=None, max_length=200, description="Optionnelle : ajoute `distance_km` depuis cette adresse.")
+    include_hours: bool = True
+    include_image: bool = False
+    fresh: bool = Field(default=False, description="Recharge la carte au lieu du cache de 30 min.")
+
+
+class ItemsQuery(Strict):
+    store: str = Field(min_length=10, max_length=600, description=STORE_HELP)
+    category: str | None = Field(default=None, max_length=120, description="Catégorie de la carte ou rayon de supermarché : id ou nom (partiel accepté).")
+    subcategory: str | None = Field(default=None, max_length=120, description="Sous-rayon d'un supermarché (avec category) : id ou nom.")
+    query: str | None = Field(default=None, min_length=1, max_length=100, description="Recherche dans ce magasin (toute la carte ou tout le catalogue).")
+    address: str | None = Field(default=None, max_length=200, description="Optionnelle : point de livraison pour la recherche dans le magasin.")
+    price_min: float | None = Field(default=None, ge=0, le=10000)
+    price_max: float | None = Field(default=None, ge=0, le=10000)
+    available_only: bool = Field(default=False, description="Écarte les articles épuisés.")
+    sort: Literal["menu", "price_asc", "price_desc"] = Field(default="menu", description="menu (ordre de la carte), price_asc ou price_desc.")
+    limit: int = Field(default=30, ge=1, le=200)
+    offset: int = Field(default=0, ge=0, le=5000, description="Valeur `next_offset` de la page précédente.")
+    include_description: bool = True
+    include_image: bool = False
+
+
+class ItemQuery(Strict):
+    item: str = Field(min_length=10, max_length=800, description="Id (uuid) d'un article renvoyé par /store/items ou /search, ou son lien Uber Eats.")
+    store: str | None = Field(default=None, max_length=600, description="Magasin de l'article, obligatoire si `item` est un id.")
+    include_image: bool = False
+
+
+class SearchItemsQuery(Strict):
+    query: str = Field(min_length=1, max_length=100, description="Plat ou produit, ex. « big mac », « pad thaï », « coca 33cl ».")
+    address: str = Field(min_length=2, max_length=200, description=ADDRESS_HELP)
+    vertical: Literal["all", "restaurants", "grocery", "alcohol"] = "all"
+    stores: int = Field(default=5, ge=1, le=10, description="Nombre de magasins interrogés, dans l'ordre de la recherche Uber Eats.")
+    per_store: int = Field(default=3, ge=1, le=10, description="Articles gardés par magasin.")
+    sort: Literal["relevance", "price_asc"] = "relevance"
+    price_max: float | None = Field(default=None, ge=0, le=10000)
+    open_only: bool = True
+    mode: Literal["delivery", "pickup"] = "delivery"
+    include_image: bool = False
+
+
+# ---- response models -----------------------------------------------------------------------
+
+class Location(BaseModel):
+    address: str | None = None
+    latitude: float
+    longitude: float
+
+
+class ItemSummary(BaseModel):
+    id: str
+    name: str | None = None
+    price: float | None = Field(default=None, description="Prix affiché en euros, hors options et frais.")
+    category: str | None = None
+    description: str | None = None
+    labels: list[str] | None = None
+    promotion: str | None = None
+    has_options: bool | None = Field(default=None, description="true : tailles, suppléments ou menus à choisir (voir /store/item).")
+    sold_out: bool | None = None
+    calories: int | None = None
+    image: str | None = None
+
+
+class StoreCard(BaseModel):
+    id: str
+    name: str | None = None
+    url: str | None = None
+    rating: float | None = None
+    review_count: int | None = Field(default=None, description="Nombre d'avis arrondi par Uber Eats (« 1 500+ » -> 1500).")
+    eta_min: int | None = Field(default=None, description="Délai de livraison estimé, minutes.")
+    eta_max: int | None = None
+    is_open: bool
+    status: str | None = None
+    too_far: bool | None = None
+    distance_km: float | None = None
+    delivery_fee: float | None = None
+    is_new: bool | None = None
+    offers: list[str] | None = None
+    tags: list[str] | None = None
+    image: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    items: list[ItemSummary] | None = Field(default=None, description="Produits correspondant à la recherche dans ce magasin.")
+
+
+class SearchData(BaseModel):
+    query: str
+    location: Location
+    count: int
+    next_offset: int | None = None
+    stores: list[StoreCard]
+
+
+class StoresData(BaseModel):
+    location: Location
+    count: int
+    next_offset: int | None = None
+    stores: list[StoreCard]
+
+
+class AddressCandidate(BaseModel):
+    name: str | None = None
+    address: str | None = None
+    place_id: str | None = None
+
+
+class AddressData(BaseModel):
+    query: str
+    count: int
+    addresses: list[AddressCandidate]
+
+
+class PopularCategory(BaseModel):
+    name: str
+    query: str
+
+
+class CategoriesData(BaseModel):
+    location: Location
+    categories: list[PopularCategory]
+    frequent_searches: dict[str, list[str]] | None = None
+
+
+class Suggestion(BaseModel):
+    type: Literal["store", "query"]
+    text: str | None = None
+    store_id: str | None = None
+    url: str | None = None
+
+
+class SuggestionsData(BaseModel):
+    query: str
+    count: int
+    suggestions: list[Suggestion]
+
+
+class Named(BaseModel):
+    id: str | None = None
+    name: str | None = None
+
+
+class MenuCategory(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    menu: str | None = None
+    item_count: int
+
+
+class DayHours(BaseModel):
+    days: str
+    hours: list[str]
+
+
+class Menu(BaseModel):
+    id: str
+    name: str | None = None
+    hours: str | None = None
+
+
+class StoreData(BaseModel):
+    id: str
+    name: str | None = None
+    url: str | None = None
+    type: str | None = None
+    chain: str | None = None
+    cuisines: list[str] | None = None
+    price_level: str | None = None
+    rating: float | None = None
+    review_count: int | None = None
+    is_open: bool | None = None
+    status: str | None = None
+    notice: str | None = None
+    address: str | None = None
+    postal_code: str | None = None
+    city: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    distance_km: float | None = None
+    phone: str | None = None
+    promotion: str | None = None
+    hours: list[DayHours] | None = None
+    menus: list[Menu] | None = None
+    image: str | None = None
+    item_count: int
+    categories: list[MenuCategory] | None = None
+    aisles: list[Named] | None = None
+    storefront: list[MenuCategory] | None = None
+    catalog_note: str | None = None
+
+
+class StoreRef(BaseModel):
+    id: str
+    name: str | None = None
+    url: str | None = None
+
+
+class ItemsData(BaseModel):
+    store: StoreRef
+    query: str | None = None
+    category: Named | None = None
+    subcategory: Named | None = None
+    subcategories: list[Named] | None = None
+    total: int | None = Field(default=None, description="Articles correspondants ; absent quand le rayon a encore des pages non chargées.")
+    count: int
+    next_offset: int | None = None
+    items: list[ItemSummary]
+
+
+class Choice(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    extra_price: float | None = Field(default=None, description="Supplément en euros ; absent si gratuit.")
+    sold_out: bool | None = None
+    options: list[OptionGroup] | None = None
+
+
+class OptionGroup(BaseModel):
+    name: str | None = None
+    required: bool
+    min: int | None = None
+    max: int | None = None
+    choices: list[Choice]
+
+
+class ItemDetail(ItemSummary):
+    url: str | None = None
+    images: list[str] | None = None
+    dietary: list[str] | None = None
+    unavailable_reason: str | None = None
+    disclaimer: str | None = None
+    options: list[OptionGroup] | None = None
+
+
+class ItemData(BaseModel):
+    store: StoreRef
+    item: ItemDetail
+
+
+class ItemStore(BaseModel):
+    id: str
+    name: str | None = None
+    url: str | None = None
+    rating: float | None = None
+    eta_min: int | None = None
+    eta_max: int | None = None
+    distance_km: float | None = None
+    is_open: bool | None = None
+
+
+class FoundItem(ItemSummary):
+    store: ItemStore
+
+
+class SearchItemsData(BaseModel):
+    query: str
+    location: Location
+    stores_searched: int
+    failed_stores: int | None = None
+    count: int
+    items: list[FoundItem]
+
+
+Choice.model_rebuild()

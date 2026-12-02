@@ -7,7 +7,8 @@ Usage:
   python3 traffic_stats.py 7d --svc vinted
   python3 traffic_stats.py today --lines   # add the per-proxy-line table
 
-Bytes are what came over the wire (compressed), i.e. what the proxy bills, minus headers.
+Bytes are what came over the wire (compressed), i.e. what the proxy bills, minus TLS/CONNECT overhead
+(headers excluded for vinted and leboncoin, included for ubereats).
 """
 
 from __future__ import annotations
@@ -90,7 +91,7 @@ def status_bucket(status) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("since", nargs="?", default="24h")
-    ap.add_argument("--svc", choices=["vinted", "leboncoin"])
+    ap.add_argument("--svc", choices=["vinted", "leboncoin", "ubereats"])
     ap.add_argument("--lines", action="store_true", help="détail par ligne proxy")
     args = ap.parse_args()
 
