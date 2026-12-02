@@ -101,6 +101,17 @@ def test_restaurant_bundle_keeps_real_categories_and_unique_items():
     assert item["price"] > 0 and item["_section"] and item["_subsection"]
 
 
+def test_store_notice_keeps_time_but_not_proxy_range():
+    raw = fixture("store_restaurant")["data"]
+    raw["storeInfoMetadata"]["storeAvailablityStatus"] = {"state": "TOO_FAR_TO_DELIVER", "displayMessage": "Trop loin pour livrer"}
+    far = P.store_bundle(raw)["details"]
+    assert far["notice"] is None and far["is_open"] is True  # judged from the proxy IP, not the user's address
+    raw["storeInfoMetadata"]["storeAvailablityStatus"] = {"state": "STORE_CLOSING_SOON", "displayMessage": "Ferme dans 3 min."}
+    assert P.store_bundle(raw)["details"]["notice"] == "Ferme dans 3 min."
+    raw["storeInfoMetadata"]["storeAvailablityStatus"] = {"state": "STORE_CLOSED", "displayMessage": "Fermé"}
+    assert P.store_bundle(raw)["details"]["is_open"] is False
+
+
 def test_grocery_bundle_lists_aisles_not_menus():
     bundle = P.store_bundle(fixture("store_grocery")["data"])
     assert bundle["is_grocery"] is True and bundle["details"]["type"] == "grocery"

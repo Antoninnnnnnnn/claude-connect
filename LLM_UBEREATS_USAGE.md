@@ -118,7 +118,9 @@ Adresses proposées par Uber Eats pour un texte : `query`, `limit` (1-10, 5 par 
 
 Fiche d'un magasin. Paramètres : `store` (obligatoire), `address` (optionnelle, ajoute `distance_km`), `include_hours` (`true`), `include_image` (`false`), `fresh` (`true` recharge la carte au lieu du cache de 30 min).
 
-Champs : `name`, `url`, `type` (`restaurant`, `grocery`…), `chain`, `cuisines`, `price_level` (€…€€€€), `rating`, `review_count`, `is_open`, `status` (« Ouvert jusqu'à 3:30 »), `notice` (« Ferme dans 3 min… », « Trop loin pour livrer »), `address`, `postal_code`, `city`, `phone`, `promotion`, `hours` (par jour, plages fusionnées, ex. `"11:00-04:15"`), `menus` (si plusieurs cartes), `item_count`.
+Champs : `name`, `url`, `type` (`restaurant`, `grocery`…), `chain`, `cuisines`, `price_level` (€…€€€€), `rating`, `review_count`, `is_open`, `status` (« Ouvert jusqu'à 3:30 »), `notice` (« Ferme dans 3 min… »), `address`, `postal_code`, `city`, `phone`, `promotion`, `hours` (par jour, plages fusionnées, ex. `"11:00-04:15"`), `menus` (si plusieurs cartes), `item_count`.
+
+La fiche ne dit pas si le magasin livre l'adresse de l'utilisateur : pour ça, utilise `too_far`, `eta_min` et `distance_km` renvoyés par `/search` ou `/stores` avec son adresse.
 
 - **Restaurant** : `categories` = sections de la carte (`id`, `name`, `item_count`, `menu` si plusieurs cartes).
 - **Supermarché** (`type: "grocery"`) : `aisles` = tous les rayons (`id`, `name`) ; `storefront` = rayons mis en avant déjà chargés. Le catalogue complet se parcourt rayon par rayon avec `/store/items`.
