@@ -222,14 +222,3 @@ Si `next` n'est pas `null`, il reste des resultats. Rappelle le meme endpoint av
 | `channel_not_found`, `playlist_not_found` | 404 | Chaine ou playlist inexistante (ou privee). Verifie le handle, ou cherche-la avec `/search?type=channel`. |
 | `sort_unavailable` | 422 | Cet onglet n'a pas ce tri. Reessaie avec `sort=latest`. |
 | `upstream_rejected` | 502 | YouTube refuse la requete. Ne reessaie pas en boucle, signale-le. |
-
-## Strategie Recommandee
-
-Pour trouver une video : `/search`, puis `/transcript` sur l'`id` choisi. Pour "les dernieres videos de X" : `/channel?channel=@X` (si tu n'as pas le handle, `/search?type=channel&q=X` d'abord). Pour une date de publication exacte : `/video`.
-
-Pour lire une video :
-
-1. Appelle `/transcript` avec la video et `lang` dans la langue de l'utilisateur puis `en` (`lang=fr,en`).
-2. Si `truncated` est `false`, tu as tout : reponds.
-3. Sinon, pagine avec `next_start` seulement si necessaire.
-4. Pour citer, reprends l'horodatage du paragraphe et donne un lien `https://www.youtube.com/watch?v=<id>&t=<secondes>s`.

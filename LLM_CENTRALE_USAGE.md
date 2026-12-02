@@ -360,14 +360,6 @@ POST /warmup
 
 Auth requise. **Operator-only** : bootstrap cookies DataDome sur www.lacentrale.fr. Ne pas appeler depuis un assistant conversationnel.
 
-## Strategie recommandee achat auto
-
-1. `/metadata` pour comprendre les filtres disponibles
-2. `/search` avec filtres stricts (`energy`, `price_max`, `zip`, `distance_km`)
-3. `/price-stats` sur le meme scope pour situer les prix
-4. `/listing/{ref}` sur 2-3 candidats seulement
-5. Ne pas promettre plus de 72 annonces par appel
-
 ## Limitations
 
 - Proxy upstream requis pour fiabilite anti-bot.

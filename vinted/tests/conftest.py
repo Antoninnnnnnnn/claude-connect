@@ -1,3 +1,7 @@
+import os
+import tempfile
+
+os.environ.setdefault("TRAFFIC_LOG_DIR", tempfile.mkdtemp(prefix="traffic-test-"))
 import sys
 from pathlib import Path
 
@@ -12,13 +16,13 @@ from app.vinted_client import VintedClient  # noqa: E402
 
 
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
+def settings() -> Settings:
     return Settings(
         _env_file=None,
         API_KEY="test-key",
-        VINTED_PROXY=None,
+        VINTED_CONNECTOR_KEY="vinted-test-key",
+        VINTED_PUBLIC_URL="https://vinted.example/vinted-api",
         VINTED_MIN_INTERVAL=0,
-        VINTED_COOKIE_FILE=str(tmp_path / "cookies.json"),
     )
 
 

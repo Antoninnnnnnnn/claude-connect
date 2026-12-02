@@ -61,3 +61,5 @@ Thumbs.db
 *~
 *.orig
 *.rej
+proxies.local.txt
+logs/

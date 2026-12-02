@@ -9,7 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
-from app.lbc_client import LeboncoinClient, LeboncoinError
+from app.lbc_client import LeboncoinClient, LeboncoinError, LeboncoinInvalid, LeboncoinNotFound
 
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,16 @@ app = FastAPI(
     docs_url="/docs",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(LeboncoinNotFound)
+async def leboncoin_not_found_handler(_: Request, exc: LeboncoinNotFound) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"ok": False, "error": str(exc)})
+
+
+@app.exception_handler(LeboncoinInvalid)
+async def leboncoin_invalid_handler(_: Request, exc: LeboncoinInvalid) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"ok": False, "error": str(exc)})
 
 
 @app.exception_handler(LeboncoinError)
@@ -69,7 +79,8 @@ def require_api_key(
 @app.get("/health")
 async def health() -> dict[str, Any]:
     proxy_count = len(settings.proxy_urls())
-    return {"ok": True, "data": {"status": "up", "proxy_configured": proxy_count > 0, "proxy_count": proxy_count}}
+    return {"ok": True, "data": {"status": "up", "proxy_configured": proxy_count > 0, "proxy_count": proxy_count,
+                                 "traffic": leboncoin.traffic(), "proxy_pool": leboncoin.pool_stats()}}
 
 
 @app.get("/metadata", dependencies=[Depends(require_api_key)])

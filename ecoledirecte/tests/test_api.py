@@ -1,0 +1,497 @@
+import asyncio
+import base64
+from unittest.mock import AsyncMock
+
+import main
+import pytest
+from ed_session import (
+    CredentialsMissing,
+    CredentialsRejected,
+    EDSessionError,
+    LoginBackoff,
+    LoginInProgress,
+    MfaRequired,
+)
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture
+def api(settings, manager, monkeypatch):
+    manager.request = AsyncMock(return_value={"code": 200, "data": {}})
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "session_manager", manager)
+    main.app.dependency_overrides[main.get_settings] = lambda: settings
+    try:
+        with TestClient(main.app, headers={"X-API-Key": settings.api_key}) as client:
+            yield client, manager
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/ready", "/status", "/mfa", "/schedule", "/homework", "/grades", "/messages"],
+)
+def test_protected_routes_never_access_upstream_without_a_key(api, path):
+    client, manager = api
+    assert client.get(path, headers={"X-API-Key": "wrong-key"}).status_code == 401
+    manager.request.assert_not_awaited()
+
+
+def test_health_is_public_and_does_not_start_a_login(api):
+    client, manager = api
+    response = client.get("/health", headers={"X-API-Key": ""})
+    assert response.json() == {"ok": True, "data": {"status": "up"}}
+    manager.request.assert_not_awaited()
+
+
+def test_readiness_actually_checks_upstream(api):
+    client, manager = api
+    assert client.get("/ready").json() == {"ok": True, "data": {"status": "ready"}}
+    manager.request.assert_awaited_once_with("get_homeworks")
+
+
+@pytest.mark.parametrize(
+    "error,status,code",
+    [
+        (CredentialsMissing("missing"), 500, None),
+        (CredentialsRejected("refused"), 502, "LOGIN_REFUSED"),
+        (LoginBackoff("wait"), 503, "LOGIN_BACKOFF"),
+        (LoginInProgress("running"), 503, "LOGIN_IN_PROGRESS"),
+        (EDSessionError("unavailable"), 502, None),
+    ],
+)
+def test_session_errors_remain_actionable(api, error, status, code):
+    client, manager = api
+    manager.request.side_effect = error
+    response = client.get("/ready")
+    assert response.status_code == status
+    assert response.json()["ok"] is False
+    assert response.json().get("code") == code
+    if status == 503:
+        assert int(response.headers["Retry-After"]) >= 1
+
+
+def test_mfa_is_relayed_and_only_proposed_answers_are_accepted(api):
+    client, manager = api
+    manager.pending_question = "A question?"
+    manager.pending_propositions = ["yes", "no"]
+    manager.request.side_effect = MfaRequired()
+    response = client.get("/ready")
+    assert response.status_code == 401
+    assert response.json()["error"] == "MFA_REQUIRED"
+    assert response.json()["mfa_data"]["propositions"] == ["yes", "no"]
+    assert client.post("/mfa", json={"answer": "guess"}).status_code == 409
+    assert client.post("/mfa", json={"answer": "yes"}).status_code == 200
+    assert client.get("/mfa").json()["mfa_required"] is False
+
+
+def test_validation_does_not_echo_a_security_answer(api):
+    client, _ = api
+    response = client.post("/mfa", json={"answer": {"private-answer": "value"}})
+    assert response.status_code == 422
+    assert "private-answer" not in response.text
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "start_date=2026-02-30",
+        "start_date=2026-11-15&end_date=2026-11-14",
+        "start_date=2026-01-01&end_date=2026-12-31",
+    ],
+)
+def test_invalid_schedule_ranges_fail_before_login(api, query):
+    client, manager = api
+    assert client.get("/schedule?" + query).status_code == 422
+    manager.request.assert_not_awaited()
+
+
+def test_schedule_defaults_end_to_a_week_after_the_requested_start(api):
+    client, manager = api
+    manager.request.return_value = {
+        "code": 200,
+        "data": [
+            {
+                "id": 2,
+                "text": "Meeting",
+                "start_date": "2026-01-02 12:00",
+                "end_date": "2026-01-02 13:00",
+                "typeCours": "EVENEMENT",
+            },
+            {
+                "id": 1,
+                "matiere": "Maths",
+                "start_date": "2026-01-01 12:00",
+                "end_date": "2026-01-01 13:00",
+                "isAnnule": True,
+            },
+        ],
+    }
+    data = client.get("/schedule?start_date=2026-01-01").json()["data"]
+    manager.request.assert_awaited_once_with(
+        "get_lessons", date_debut="2026-01-01", date_fin="2026-01-08"
+    )
+    assert [item["id"] for item in data] == [1, 2]
+    assert data[1]["subject"] == "Meeting"
+    assert data[0]["is_cancelled"] is True
+
+
+@pytest.mark.parametrize("endpoint", ["/grades", "/messages"])
+def test_invalid_school_year_fails_before_login(api, endpoint):
+    client, manager = api
+    assert client.get(endpoint + "?annee_scolaire=2025-2028").status_code == 422
+    manager.request.assert_not_awaited()
+
+
+def test_homework_content_is_decoded_and_joined_by_id(api):
+    client, manager = api
+    encoded = base64.b64encode(
+        "<p>3 &lt; 5 et 7 &gt; 6</p><ul><li>Réviser</li></ul>".encode()
+    ).decode()
+
+    async def request(method, **params):
+        if method == "get_homeworks":
+            return {
+                "data": {
+                    "2026-11-16": [
+                        {"idDevoir": 7, "matiere": "Maths", "interrogation": True}
+                    ]
+                }
+            }
+        return {
+            "data": {
+                "matieres": [
+                    {
+                        "nomProf": "Teacher",
+                        "aFaire": {"idDevoir": 7, "contenu": encoded},
+                    }
+                ]
+            }
+        }
+
+    manager.request.side_effect = request
+    body = client.get("/homework").json()
+    item = body["data"]["2026-11-16"][0]
+    assert item["content"] == "3 < 5 et 7 > 6\n- Réviser"
+    assert item["is_test"] is True
+    assert not body.get("warnings")
+
+
+def test_homework_without_content_makes_only_one_call(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": {"2026-11-16": [{"idDevoir": 7, "matiere": "Maths"}]}
+    }
+    assert client.get("/homework?with_content=false").status_code == 200
+    manager.request.assert_awaited_once_with("get_homeworks")
+
+
+def test_missing_homework_detail_is_explicit_instead_of_silent(api):
+    client, manager = api
+    manager.request.side_effect = [
+        {"data": {"2026-11-16": [{"idDevoir": 7, "matiere": "Maths"}]}},
+        EDSessionError("detail unavailable"),
+    ]
+    response = client.get("/homework")
+    assert response.status_code == 200
+    assert response.json()["warnings"] == [
+        {"code": "HOMEWORK_CONTENT_UNAVAILABLE", "dates": ["2026-11-16"]}
+    ]
+
+
+def test_qcm_during_homework_enrichment_is_not_hidden(api):
+    client, manager = api
+    manager.request.side_effect = [
+        {"data": {"2026-11-16": [{"idDevoir": 7, "matiere": "Maths"}]}},
+        MfaRequired(),
+    ]
+    assert client.get("/homework").json()["error"] == "MFA_REQUIRED"
+
+
+def test_total_homework_enrichment_has_a_deadline(api):
+    client, manager = api
+
+    async def request(method, **params):
+        if method == "get_homeworks":
+            return {"data": {"2026-11-16": [{"idDevoir": 7, "matiere": "Maths"}]}}
+        await asyncio.Event().wait()
+
+    manager.request.side_effect = request
+    body = client.get("/homework").json()
+    assert body["ok"] is True
+    assert body["warnings"][0]["dates"] == ["2026-11-16"]
+
+
+@pytest.mark.parametrize(
+    "endpoint,value",
+    [("/schedule", {}), ("/homework", []), ("/grades", []), ("/messages", [])],
+)
+def test_upstream_schema_changes_return_502_instead_of_empty_success(
+    api, endpoint, value
+):
+    client, manager = api
+    manager.request.return_value = {"code": 200, "data": value}
+    response = client.get(endpoint)
+    assert response.status_code == 502
+    assert response.json()["ok"] is False
+
+
+def test_html_parser_preserves_math_and_omits_scripts():
+    assert (
+        main.html_to_text("3 < 5 et 7 > 6<br>suite<script>secret()</script>")
+        == "3 < 5 et 7 > 6\nsuite"
+    )
+
+
+def test_standard_http_errors_use_the_documented_envelope(api):
+    client, _ = api
+    response = client.get("/unknown")
+    assert response.status_code == 404
+    assert response.json() == {"ok": False, "error": "Not Found"}
+    response = client.post("/schedule")
+    assert response.status_code == 405
+    assert response.json()["ok"] is False
+    assert response.headers["Allow"] == "GET"
+
+
+def test_school_data_is_not_cacheable(api):
+    client, _ = api
+    assert client.get("/homework").headers["Cache-Control"] == "no-store"
+
+
+def test_openapi_exposes_standard_api_key_auth(api):
+    client, _ = api
+    schema = client.get("/openapi.json").json()
+    assert (
+        schema["components"]["securitySchemes"]["APIKeyHeader"]["name"] == "X-API-Key"
+    )
+    assert schema["paths"]["/ready"]["get"]["security"] == [{"APIKeyHeader": []}]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/health",
+        "/status",
+        "/ready",
+        "/mfa",
+        "/schedule",
+        "/homework",
+        "/grades",
+        "/messages",
+        "/messages/7",
+    ],
+)
+def test_unknown_query_parameters_are_rejected_before_upstream_access(api, path):
+    client, manager = api
+    response = client.get(path, params={"invented_filter": "secret-value"})
+    assert response.status_code == 422
+    assert response.json()["error"] == "Unknown query parameters"
+    assert "secret-value" not in response.text
+    manager.request.assert_not_awaited()
+
+
+def test_unknown_query_parameters_do_not_override_authentication(api):
+    client, manager = api
+    assert (
+        client.get("/homework?invented=1", headers={"X-API-Key": "invalid"}).status_code
+        == 401
+    )
+    manager.request.assert_not_awaited()
+
+
+def test_compact_schedule_preserves_identity_times_and_cancellation(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": [
+            {
+                "id": 8,
+                "matiere": "Maths",
+                "start_date": "2026-11-16 08:00",
+                "end_date": "2026-11-16 09:00",
+                "isAnnule": True,
+                "color": "#abc",
+                "codeMatiere": "MAT",
+                "groupeCode": "G1",
+            }
+        ]
+    }
+    full = client.get("/schedule").json()["data"][0]
+    compact = client.get("/schedule?compact=true").json()["data"][0]
+    assert "color" in full and "subject_code" in full
+    assert not {"color", "subject_code", "has_homework", "has_content"}.intersection(
+        compact
+    )
+    for key in [
+        "id",
+        "start",
+        "end",
+        "subject",
+        "prof",
+        "room",
+        "group",
+        "is_cancelled",
+        "is_modified",
+    ]:
+        assert compact[key] == full[key]
+
+
+def test_past_homework_date_uses_the_actual_day_route(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": {
+            "matieres": [
+                {
+                    "matiere": "Maths",
+                    "codeMatiere": "MAT",
+                    "interrogation": True,
+                    "nomProf": "Teacher",
+                    "aFaire": {
+                        "idDevoir": 91,
+                        "effectue": True,
+                        "donneLe": "2026-01-01",
+                        "contenu": base64.b64encode(b"Past homework").decode(),
+                    },
+                }
+            ]
+        }
+    }
+    response = client.get("/homework?date=2026-01-02")
+    assert response.status_code == 200
+    item = response.json()["data"]["2026-01-02"][0]
+    assert (
+        item["content"] == "Past homework"
+        and item["is_test"] is True
+        and item["done"] is True
+    )
+    manager.request.assert_awaited_once_with("get_homeworks_by_date", date="2026-01-02")
+
+
+def test_dated_homework_without_content_omits_text(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": {
+            "matieres": [
+                {"matiere": "Maths", "aFaire": {"idDevoir": 1, "contenu": "Homework"}}
+            ]
+        }
+    }
+    response = client.get("/homework?date=2026-01-02&with_content=false")
+    assert "content" not in response.json()["data"]["2026-01-02"][0]
+    assert manager.request.await_count == 1
+
+
+def test_invalid_homework_date_does_not_start_login(api):
+    client, manager = api
+    assert client.get("/homework?date=2026-02-30").status_code == 422
+    manager.request.assert_not_awaited()
+
+
+def test_empty_past_homework_day_is_an_empty_collection(api):
+    client, manager = api
+    manager.request.return_value = {"data": {"matieres": []}}
+    assert client.get("/homework?date=2026-01-02").json() == {"ok": True, "data": {}}
+
+
+def test_messages_headers_include_id_and_never_bulk_load_contents(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": {
+            "messages": {
+                "received": [
+                    {
+                        "id": 7,
+                        "content": "private-body",
+                        "subject": "Subject",
+                        "from": {"prenom": "A", "nom": "Teacher"},
+                    }
+                ]
+            }
+        }
+    }
+    body = client.get("/messages").json()
+    assert body["data"][0]["id"] == 7
+    assert "private-body" not in str(body)
+    assert manager.request.await_count == 1
+
+
+def test_message_detail_decodes_body_and_uses_the_supplied_year(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": {
+            "id": 7,
+            "content": base64.b64encode("<p>Texte reçu</p>".encode()).decode(),
+            "subject": "Subject",
+            "read": True,
+            "files": [{"id": 1}],
+            "from": {"nom": "Teacher"},
+        }
+    }
+    response = client.get("/messages/7?annee_scolaire=2025-2026")
+    assert response.status_code == 200
+    assert response.json()["data"]["content"] == "Texte reçu"
+    assert response.json()["data"]["has_files"] is True
+    manager.request.assert_awaited_once_with(
+        "get_message", message_id=7, annee_scolaire="2025-2026"
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/messages/0",
+        "/messages/-1",
+        "/messages/not-an-id",
+        "/messages/7?annee_scolaire=2025-2028",
+    ],
+)
+def test_invalid_message_identifiers_and_years_do_not_access_upstream(api, path):
+    client, manager = api
+    assert client.get(path).status_code == 422
+    manager.request.assert_not_awaited()
+
+
+def test_message_not_found_is_not_a_success_with_empty_body(api):
+    client, _ = api
+    assert client.get("/messages/7").status_code == 404
+
+
+def test_incomplete_message_payload_is_not_reported_as_an_empty_message(api):
+    client, manager = api
+    manager.request.return_value = {"data": {"id": 7}}
+    assert client.get("/messages/7").status_code == 502
+
+
+def test_ds_slots_are_tests_even_when_they_have_no_homework(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": [
+            {
+                "id": 9,
+                "matiere": "DEVOIR SURVEILLE",
+                "codeMatiere": "DS",
+                "start_date": "2026-11-17 08:00",
+                "end_date": "2026-11-17 08:55",
+            }
+        ]
+    }
+    for suffix in ["", "?compact=true"]:
+        item = client.get("/schedule" + suffix).json()["data"][0]
+        assert item["is_test"] is True
+        assert item["subject"] == "DEVOIR SURVEILLE"
+
+
+def test_regular_classes_are_not_labeled_as_scheduled_tests(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": [{"id": 10, "matiere": "Maths", "codeMatiere": "MATHS"}]
+    }
+    assert client.get("/schedule").json()["data"][0]["is_test"] is False
+
+
+def test_message_detail_checks_that_upstream_returned_the_requested_message(api):
+    client, manager = api
+    manager.request.return_value = {"data": {"id": 8, "content": "Wrong message"}}
+    assert client.get("/messages/7").status_code == 502

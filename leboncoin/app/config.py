@@ -31,20 +31,32 @@ class Settings(BaseSettings):
 
     # Short on purpose: a tarpitted residential exit IP trickles at a few KB/s, so it is
     # cheaper to abandon it and reconnect (new exit IP) than to wait it out.
-    lbc_timeout: float = Field(default=12.0, validation_alias=AliasChoices("LBC_TIMEOUT"))
+    lbc_timeout: float = Field(default=8.0, validation_alias=AliasChoices("LBC_TIMEOUT"))
     lbc_min_interval: float = Field(default=1.5, validation_alias=AliasChoices("LBC_MIN_INTERVAL"))
-    lbc_max_retries: int = Field(default=6, validation_alias=AliasChoices("LBC_MAX_RETRIES"))
+    lbc_max_retries: int = Field(default=3, validation_alias=AliasChoices("LBC_MAX_RETRIES"))
     # The mobile JSON API expects a mobile-app client: desktop TLS fingerprints get 403'd.
     lbc_impersonates: str = Field(default="safari_ios,chrome_android,firefox", validation_alias=AliasChoices("LBC_IMPERSONATES"))
-    lbc_rotate_proxy_per_request: bool = Field(default=True, validation_alias=AliasChoices("LBC_ROTATE_PROXY_PER_REQUEST"))
     lbc_max_pages_per_search: int = Field(default=3, validation_alias=AliasChoices("LBC_MAX_PAGES_PER_SEARCH"))
-    # Requests always go through the proxy pool; set this to true to let a failing pool fall
-    # back on the server's own IP instead of erroring out.
-    lbc_allow_direct_fallback: bool = Field(default=False, validation_alias=AliasChoices("LBC_ALLOW_DIRECT_FALLBACK"))
     # A response slower than this retires the session: its exit IP is throttled.
     lbc_slow_session_seconds: float = Field(default=4.0, validation_alias=AliasChoices("LBC_SLOW_SESSION_SECONDS"))
     lbc_session_ttl: float = Field(default=600.0, validation_alias=AliasChoices("LBC_SESSION_TTL"))
-    lbc_cache_ttl: float = Field(default=20.0, validation_alias=AliasChoices("LBC_CACHE_TTL"))
+    # Direct first; after a 403 the proxy pool takes over for this many seconds, then we retry direct.
+    lbc_proxy_cooldown: float = Field(default=600.0, validation_alias=AliasChoices("LBC_PROXY_COOLDOWN"))
+    # true : toujours passer par le proxy (nouvelle IP de sortie a chaque requete), jamais en direct.
+    lbc_proxy_always: bool = Field(default=False, validation_alias=AliasChoices("LBC_PROXY_ALWAYS"))
+    lbc_cache_ttl: float = Field(default=120.0, validation_alias=AliasChoices("LBC_CACHE_TTL"))
+    # An ad is cached per id this long; a 404 ad is remembered as gone and never requested again.
+    lbc_ad_cache_ttl: float = Field(default=900.0, validation_alias=AliasChoices("LBC_AD_CACHE_TTL"))
+    # A proxy line that got a 403/429 rests this long before being used again.
+    lbc_proxy_rest: float = Field(default=60.0, validation_alias=AliasChoices("LBC_PROXY_REST"))
+    # File of sticky proxy lines (one per line); takes precedence over every *_PROXY variable when present.
+    proxy_pool_file: str | None = Field(default=None, validation_alias=AliasChoices("LBC_PROXY_FILE", "PROXY_POOL_FILE"))
+    # Per-IP pacing: one line is never reused within this many seconds (the pool waits rather than burst one IP).
+    lbc_proxy_line_gap: float = Field(default=10.0, validation_alias=AliasChoices("LBC_PROXY_LINE_GAP"))
+    # A caller never waits longer than this for the pacing; beyond it the pool relaxes the gap (and counts it).
+    lbc_proxy_max_wait: float = Field(default=5.0, validation_alias=AliasChoices("LBC_PROXY_MAX_WAIT"))
+    # Sticky session lifetime minus a margin: past it the provider swaps the IP, so the line's session is dropped.
+    lbc_proxy_sticky_ttl: float = Field(default=1740.0, validation_alias=AliasChoices("LBC_PROXY_STICKY_TTL"))
     lbc_cache_max_entries: int = Field(default=256, validation_alias=AliasChoices("LBC_CACHE_MAX_ENTRIES"))
 
     @field_validator(
@@ -64,6 +76,11 @@ class Settings(BaseSettings):
         return clean or None
 
     def proxy_urls(self) -> list[str]:
+        from app.proxy_pool import load_proxy_file
+
+        pool = load_proxy_file(self.proxy_pool_file)
+        if pool:
+            return pool
         values: list[str] = []
         if self.lbc_proxies:
             for part in self.lbc_proxies.replace("\n", ",").replace(";", ",").split(","):

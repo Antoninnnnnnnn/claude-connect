@@ -9,10 +9,8 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-
 from ed_session import EDSessionManager, scrub_secrets
 from main import current_school_year, decode_content
-
 
 # --------------------------------------------------------- credential scrubbing
 
@@ -113,8 +111,14 @@ def test_success_resets_everything(manager):
 
 def test_status_shape(manager):
     assert set(manager.status()) == {
-        "logged_in", "eleve_id", "mfa_pending", "consecutive_failures",
-        "credential_failures", "credentials_rejected", "retry_in_s", "last_error",
+        "logged_in",
+        "eleve_id",
+        "mfa_pending",
+        "consecutive_failures",
+        "credential_failures",
+        "credentials_rejected",
+        "retry_in_s",
+        "last_error",
     }
 
 
@@ -201,7 +205,7 @@ def test_existing_qcm_file_is_loaded(settings):
 def test_decode_base64_content():
     import base64
 
-    encoded = base64.b64encode("Exercices 4 et 5 page 32".encode()).decode()
+    encoded = base64.b64encode(b"Exercices 4 et 5 page 32").decode()
     assert decode_content(encoded) == "Exercices 4 et 5 page 32"
 
 

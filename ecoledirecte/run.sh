@@ -1,4 +1,5 @@
-#!/bin/bash
-cd /home/antonin/claude-connect/ecoledirecte
-source venv/bin/activate
-uvicorn main:app --host 0.0.0.0 --port 8093
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+# Settings loads the shared .env and defaults to loopback, just like systemd.
+exec ./venv/bin/python main.py
