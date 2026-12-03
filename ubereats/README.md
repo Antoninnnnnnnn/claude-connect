@@ -72,6 +72,8 @@ Uber Eats refuse (403) les empreintes TLS non navigateur : `curl_cffi` imite Chr
   vue dans un résultat, sans recharger la fiche.
 - **Listes stables** : une recherche ou une liste de magasins est lue par morceaux d'au moins 20 et gardée 3 min ; les pages suivantes la prolongent au lieu de redemander à Uber, dont le classement change d'un appel à l'autre (doublons et trous).
 - **Parallélisme** : adresse et fiche magasin en parallèle ; une comparaison lance toutes ses recherches en magasin en même temps (jusqu'à `UBEREATS_MAX_CONCURRENCY`, 8) sur la même connexion chaude ; 10 magasins en ~1,5 s.
+- **Plusieurs IP en parallèle** : des appels simultanés se répartissent sur jusqu'à 4 IP du pool (2 par IP) au lieu de tous passer par la même, qu'Uber refuse en cas de rafale ; en séquence, une seule IP reste chaude. Timeouts courts (4 s connexion, 9 s lecture) et **doublon de secours** : un appel encore en attente après 3,5 s repart sur une autre IP, la première réponse gagne (`UBEREATS_HEDGE_AFTER`, 0 = désactivé).
+- **Plafond de comparaisons** : au plus 3 `/search/items` simultanés ; la suivante reçoit un JSON `busy` (503, `retry_after` 10) au lieu de s'empiler. Un « error code: 502 » en texte brut vient de Cloudflare (le tunnel a coupé la connexion), pas du service : le skill dit de réessayer une fois.
 - **Préchauffage** : la connexion TLS vers Uber est ouverte au démarrage (`UBEREATS_WARM_ON_START`).
 - Caches avec fusion des appels identiques simultanés ; réponses gzip/brotli.
 - Pas de cookie conservé (`discard_cookies`) : chaque appel envoie seulement ses filtres.

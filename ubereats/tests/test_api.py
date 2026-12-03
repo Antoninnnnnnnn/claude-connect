@@ -67,7 +67,8 @@ def test_search_resolves_address_once_and_maps_filters(make_api):
     api.get("/search", params=params)
     api.get("/search", params={**params, "query": "sushi"})
     assert client.rpcs().count("mapsSearchV1") == 1 and client.rpcs().count("getDeliveryLocationV1") == 1
-    assert client.rpcs().count("getSearchFeedV1") == 2
+    main = [c for c in client.calls if c["rpc"] == "getSearchFeedV1" and c["body"]["vertical"] == "ALL"]
+    assert len(main) == 2  # one list per distinct query (the extra "courses" lookup is counted apart)
 
 
 def test_pagination_extends_one_stable_list(make_api):
@@ -76,7 +77,8 @@ def test_pagination_extends_one_stable_list(make_api):
     served = []
 
     def feed(call):
-        served.append(call["body"]["pageInfo"])
+        if call["body"]["vertical"] == "ALL":
+            served.append(call["body"]["pageInfo"])
         answer = fixture("search_feed")
         offset = call["body"]["pageInfo"]["offset"]
         items = []
@@ -407,7 +409,8 @@ def test_search_is_case_insensitive_for_the_cache(make_api):
     client, api = make_api()
     api.get("/search", params={"query": "Pizza", "address": ADDRESS})
     api.get("/search", params={"query": "pizza", "address": ADDRESS})
-    assert client.rpcs().count("getSearchFeedV1") == 2  # one page + its completion, not four
+    main = [c for c in client.calls if c["rpc"] == "getSearchFeedV1" and c["body"]["vertical"] == "ALL"]
+    assert len(main) == 2  # one list per distinct query (the extra "courses" lookup is counted apart)  # one page + its completion, not four
 
 
 def test_dish_comparison_picks_stores_by_chain_search(make_api):
@@ -769,3 +772,134 @@ def test_store_type_name_match_and_exclude_grocery(make_api):
     assert named[0]["name_match"] is True
     both = api.get("/search/items", params={"query": "coca", "address": ADDRESS, "vertical": "grocery", "exclude_grocery": True}).json()["data"]
     assert both["count"] == 0 and both["stores_searched"] == 0  # the supermarkets are left out, the list itself is Uber's
+
+
+def test_store_type_is_filled_from_the_grocery_vertical(make_api):
+    shop = fixture("search_grocery")  # the stores Uber lists in its courses vertical
+    def feed(call):
+        return shop if call["body"]["vertical"] == "SHOP" else fixture("search_feed")
+    client, api = make_api(default_handler({"getSearchFeedV1": feed}))
+    groceries = {r["store"]["storeUuid"] for r in shop["data"]["feedItems"] for r in [r["miniStoreWithItems"]]}
+    cards = fixture("search_feed")["data"]["feedItems"]
+    cards[0]["store"]["storeUuid"] = next(iter(groceries))  # one result is a supermarket Uber also lists in courses
+    def mixed(call):
+        if call["body"]["vertical"] == "SHOP":
+            return shop
+        answer = fixture("search_feed")
+        answer["data"]["feedItems"][0]["store"]["storeUuid"] = next(iter(groceries))
+        return answer
+    client, api = make_api(default_handler({"getSearchFeedV1": mixed}))
+    stores = api.get("/search", params={"query": "pizza", "address": ADDRESS}).json()["data"]["stores"]
+    assert [s["type"] for s in stores] == ["grocery", "restaurant", "restaurant"]
+    only = api.get("/search", params={"query": "pizza", "address": ADDRESS, "vertical": "grocery"}).json()["data"]["stores"]
+    assert all(s["type"] == "grocery" for s in only)
+
+
+def test_parallel_calls_spread_over_several_lines_and_sequential_ones_stay_on_one(make_api):
+    import asyncio
+    lines = "http://u:p_session-AAAAAA@h:1,http://u:p_session-BBBBBB@h:1,http://u:p_session-CCCCCC@h:1,http://u:p_session-DDDDDD@h:1"
+    client, api = make_api(proxy=lines, proxy_always=True)
+    api.get("/address", params={"query": "rue a"})
+    api.get("/address", params={"query": "rue b"})
+    assert len({c["line"] for c in client.calls}) == 1  # sequential: one warm connection
+    async def burst():
+        return await asyncio.gather(*(client.addresses(query=f"rue {n}") for n in range(8)))
+    asyncio.run(burst()) if False else None  # the TestClient owns the loop: exercise the picker directly
+    async def pick_many():
+        picks = [await client._pick() for _ in range(8)]
+        return [line for _, line in picks]
+    loop = asyncio.new_event_loop()
+    try:
+        chosen = loop.run_until_complete(pick_many())
+    finally:
+        loop.close()
+    assert 2 <= len(set(chosen)) <= 4 and max(chosen.count(l) for l in set(chosen)) <= 3
+
+
+def test_too_many_comparisons_in_flight_get_a_json_busy(make_api):
+    client, api = make_api()
+    client._heavy = 3
+    response = api.get("/search/items", params={"query": "frite", "address": ADDRESS})
+    assert response.status_code == 503 and response.json()["code"] == "busy" and response.json()["retry_after"] == 10
+
+
+def test_a_slow_call_is_doubled_on_another_line_and_the_first_answer_wins(make_api):
+    import time as _t
+    lines = "http://u:p_session-AAAAAA@h:1,http://u:p_session-BBBBBB@h:1"
+    seen = []
+
+    async def slow_first(call):
+        return None
+
+    def handler(call):
+        seen.append(call["line"])
+        return default_handler()(call)
+
+    client, api = make_api(handler, proxy=lines, proxy_always=True, hedge_after=0.05)
+    original = client._new_session
+
+    class SlowSession:
+        def __init__(self, inner, delay):
+            self.inner, self.delay = inner, delay
+
+        async def post(self, *a, **k):
+            import asyncio
+            await asyncio.sleep(self.delay)
+            return await self.inner.post(*a, **k)
+
+        async def close(self):
+            return None
+
+    first = {"done": False}
+
+    def new_session(proxy):
+        inner = original(proxy)
+        delay = 0.6 if not first["done"] else 0.0
+        first["done"] = True  # only the first session (the first line) is slow
+        return SlowSession(inner, delay)
+
+    client._new_session = new_session
+    started = _t.time()
+    response = api.get("/address", params={"query": "rue de la gare"})
+    assert response.status_code == 200
+    assert _t.time() - started < 0.5, "the fast duplicate on the other line should have answered first"
+    assert client.health_status()["traffic"]["hedged"] == 1 and len(seen) == 1  # the slow original was cancelled
+
+
+def test_aisle_mode_is_learnt_on_one_section_before_the_others(make_api):
+    modes = []
+
+    def catalog(call):
+        collection = "sectionTypes" in call["body"]["storeFilters"]
+        modes.append(collection)
+        if collection:
+            return {"status": "success", "data": {"catalog": [{"type": "EMPTY_STATE", "payload": {}}], "pagingInfo": {"hasMore": False}}}
+        page = fixture("catalog_aisle")
+        page["data"]["breadcrumbs"] = {"breadcrumbItems": [{"title": {"richTextElements": [{"text": {"text": {"text": "Aisle"}}, "type": "text"}]}}]}
+        return page
+
+    search = fixture("instore_search")
+    n = 0
+    for sections in search["data"]["catalogSectionsMap"].values():
+        for section in sections:
+            section["payload"]["standardItemsPayload"]["title"] = None
+            for item in section["payload"]["standardItemsPayload"]["catalogItems"]:
+                item["sectionUuid"] = f"1111111{n % 3}-1111-4111-8111-111111111111"  # three distinct sections
+                item["productInfo"] = {"productUuid": "p" + item["uuid"]}
+                n += 1
+    _, api = make_api(default_handler({"getInStoreSearchV1": search, "getCatalogPresentationV2": catalog}))
+    data = api.get("/store/items", params={"store": GROCERY_ID, "query": "frite", "address": ADDRESS, "limit": 50}).json()["data"]
+    assert data["items"] and all(i.get("category") == "Aisle" for i in data["items"])
+    assert modes[:2] == [True, False] and modes[2:] == [False, False]  # one wrong guess in total, not one per section
+
+
+def test_no_aisle_lookup_when_fields_do_not_ask_for_it(make_api):
+    search = fixture("instore_search")
+    for sections in search["data"]["catalogSectionsMap"].values():
+        for section in sections:
+            section["payload"]["standardItemsPayload"]["title"] = None
+            for item in section["payload"]["standardItemsPayload"]["catalogItems"]:
+                item["productInfo"] = {"productUuid": "p" + item["uuid"]}
+    client, api = make_api(default_handler({"getInStoreSearchV1": search}))
+    api.get("/search/items", params={"query": "frite", "address": ADDRESS, "store_ids": GROCERY_ID, "fields": "name,price"})
+    assert "getCatalogPresentationV2" not in client.rpcs()
