@@ -48,6 +48,12 @@ logger = logging.getLogger(__name__)
 SITE = "https://www.ubereats.com"
 ROTATE_AFTER = 25
 NAMED_ROWS = 12
+# Parallel calls spread over several sticky IPs (Uber refuses an IP that bursts), a couple per IP at most.
+ACTIVE_LINES = 4
+PER_LINE_CONCURRENCY = 2
+# Comparisons (dozens of upstream calls each) in flight at once; one more gets a JSON `busy` instead of queueing.
+MAX_HEAVY = 3
+HEDGE_MAX_INFLIGHT = 6
 LIGHT_REST = 30.0
 
 # sortAndFilters ids. The same in every market checked (US, GB, JP by omkarcloud; FR here).
@@ -130,8 +136,10 @@ class UberEatsClient:
                                sticky_ttl=settings.proxy_sticky_ttl, max_wait=settings.proxy_max_wait)
         self._direct: AsyncSession | None = None
         self._sessions: dict[str, AsyncSession] = {}
-        self._line: str | None = None
-        self._line_uses = 0
+        self._active: list[str] = []
+        self._uses: dict[str, int] = {}
+        self._inflight: dict[str, int] = {}
+        self._heavy = 0
         self._line_lock = asyncio.Lock()
         self._proxy_until = 0.0
         self._dns: dict[str, tuple[float, str]] = {}
@@ -143,6 +151,7 @@ class UberEatsClient:
         self._item_paths: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
         self._store_points: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._aisle_modes: dict[str, bool] = {}
+        self._mode_prior = True
         self._store_types: OrderedDict[str, str] = OrderedDict()  # "grocery" | "restaurant", learnt from the products seen
         # Append-only store lists per (search, filters, address): pagination stays stable between calls.
         self._lists: OrderedDict[tuple, dict] = OrderedDict()
@@ -224,7 +233,7 @@ class UberEatsClient:
     def _use_proxy(self) -> bool:
         return self.settings.proxy_always or (bool(self._pool) and time.monotonic() < self._proxy_until)
 
-    async def _pick(self) -> tuple[AsyncSession, str | None]:
+    async def _pick(self, avoid: set | None = None) -> tuple[AsyncSession, str | None]:
         if not self._use_proxy():
             if self._direct is None:
                 self._direct = self._new_session(None)
@@ -232,26 +241,34 @@ class UberEatsClient:
         if not self._pool:
             raise UberEatsError("UBEREATS_PROXY_ALWAYS est actif mais aucun proxy n'est configuré.", code="no_proxy", status=503)
         async with self._line_lock:
-            line = self._line
-            if line is not None and (self._line_uses >= ROTATE_AFTER or self._pool.session_expired(line)):
-                self._drop_session(line)
-                line = None
-            if line is None:
+            for line in list(self._active):
+                if self._uses.get(line, 0) >= ROTATE_AFTER or self._pool.session_expired(line):
+                    self._drop_session(line)
+            usable = [l for l in self._active if l not in (avoid or ())]
+            line = min(usable, key=lambda l: self._inflight.get(l, 0), default=None)
+            if line is None or (self._inflight.get(line, 0) >= PER_LINE_CONCURRENCY and len(self._active) < ACTIVE_LINES):
                 line, wait = self._pool.acquire()
                 if wait > 0:
                     await asyncio.sleep(wait)
-                self._line, self._line_uses = line, 0
+                self._active.append(line)
+                self._uses[line] = 0
                 self._traffic["line_switches"] += 1
-            self._line_uses += 1
+            self._uses[line] += 1
+            self._inflight[line] = self._inflight.get(line, 0) + 1
             session = self._sessions.get(line)
             if session is None:
                 session = self._sessions[line] = self._new_session(await self._resolved(line))
         return session, line
 
+    def _release(self, line: str | None) -> None:
+        if line and self._inflight.get(line):
+            self._inflight[line] -= 1
+
     def _drop_session(self, line: str | None) -> None:
         session = self._sessions.pop(line, None) if line else None
-        if line and self._line == line:
-            self._line = None
+        if line in self._active:
+            self._active.remove(line)
+            self._uses.pop(line, None)
         if session is not None:
             loop = asyncio.get_running_loop()
             loop.call_later(30, lambda: loop.create_task(session.close()))
@@ -268,7 +285,8 @@ class UberEatsClient:
         self._drop_session(line)
         logger.warning("ubereats: %s refused, line rested (%s)", line_label(line), self._pool.stats())
 
-    async def _post(self, name: str, body: dict, point: dict | None, pickup: bool, kind: str) -> Any:
+    async def _post(self, name: str, body: dict, point: dict | None, pickup: bool, kind: str, *,
+                    ctx: dict | None = None, avoid: set | None = None) -> Any:
         url = f"{SITE}/_p/api/{name}?localeCode={self.locale}"
         headers = {
             "accept": "*/*",
@@ -288,7 +306,9 @@ class UberEatsClient:
             headers["cookie"] = "; ".join(cookies)
         payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
 
-        session, line = await self._pick()
+        session, line = await self._pick(avoid or set())
+        if ctx is not None:
+            ctx["line"] = line
         started = time.monotonic()
         via = line_label(line)
         try:
@@ -300,6 +320,8 @@ class UberEatsClient:
                 self._pool.rest(line, LIGHT_REST)
                 self._drop_session(line)
             raise _Transient(f"{type(exc).__name__}: {str(exc)[:120]}") from None
+        finally:
+            self._release(line)
         # Body (still compressed) + headers: what the proxy bills, minus the TLS/CONNECT overhead.
         wire = int(getattr(response, "response_size", 0) or getattr(response, "download_size", 0) or 0)
         raw = response.content or b""
@@ -343,17 +365,45 @@ class UberEatsClient:
             raise UberEatsError(f"Échec Uber Eats ({name}) : {message[:200] or code or 'inconnu'}.", code="upstream_error", status=502)
         return data.get("data")
 
+    async def _hedged(self, name: str, body: dict, point: dict | None, pickup: bool, kind: str) -> Any:
+        """One attempt; if it is still pending after `hedge_after` seconds (a slow proxy exit), the same call also starts
+        on another IP and the first answer wins. Only while the service is not already busy."""
+        wait = self.settings.hedge_after
+        if not wait or not self._use_proxy():
+            return await self._post(name, body, point, pickup, kind)
+        first_ctx: dict = {}
+        first = asyncio.create_task(self._post(name, body, point, pickup, kind, ctx=first_ctx))
+        done, _ = await asyncio.wait({first}, timeout=wait)
+        if done or sum(self._inflight.values()) > HEDGE_MAX_INFLIGHT:
+            return await first
+        self._traffic["hedged"] = self._traffic.get("hedged", 0) + 1
+        second = asyncio.create_task(self._post(name, body, point, pickup, kind, avoid={first_ctx.get("line")}))
+        pending, error = {first, second}, None
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if task.exception() is None:
+                        return task.result()
+                    error = error or task.exception()
+            raise error
+        finally:
+            for task in pending:
+                task.cancel()
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
     async def rpc(self, name: str, body: dict, *, point: dict | None = None, pickup: bool = False, kind: str = "other") -> Any:
         last = ""
         blocked = 0
         for _ in range(self.settings.max_attempts):
             try:
-                return await self._post(name, body, point, pickup, kind)
+                return await self._hedged(name, body, point, pickup, kind)
             except _Blocked as exc:
                 blocked += 1
                 last = str(exc)
             except _Transient as exc:
                 last = str(exc)
+                logger.info("ubereats: %s retried after %s", name, last)
         self._last_error = f"{name}: {last}"
         if blocked == self.settings.max_attempts:
             raise UberEatsError("Uber Eats bloque les adresses IP utilisées (anti-robot). Réessayer plus tard.",
@@ -638,6 +688,26 @@ class UberEatsClient:
                     out.pop(key, None)
         return out
 
+    async def _grocery_ids(self, query: str, point: dict, pickup: bool) -> set[str] | None:
+        """Ids of the supermarkets Uber lists for this search (its `courses` vertical; one cached ~15 KB call): the search
+        cards carry no store type. None when the lookup failed (the type then stays unknown)."""
+        try:
+            state = await self._search_state(query, point, "grocery", "recommended", None, None, False, False, pickup, None,
+                                             0, 20, lambda c: True)
+        except UberEatsError:
+            return None
+        for store_id in state["seen"]:
+            self._store_types[store_id] = "grocery"
+        return set(state["seen"])
+
+    def _type_of(self, store_id: str, shop: set[str] | None, vertical: str) -> str | None:
+        known = self._store_types.get(store_id)
+        if known:
+            return known
+        if vertical == "grocery":
+            return "grocery"
+        return "restaurant" if shop is not None and vertical in ("all", "restaurants") else None
+
     async def search(self, *, query: str, address: str, vertical: str = "all", sort: str = "recommended",
                      min_rating: float | None = None, price_levels: list[int] | None = None, offers: bool = False,
                      top_rated: bool = False, pickup: bool = False, open_only: bool = False, limit: int = 20,
@@ -646,13 +716,15 @@ class UberEatsClient:
                      include_related: bool = False) -> dict[str, Any]:
         point, location = await self.resolve(address)
         accept = (lambda c: c["is_open"]) if open_only else (lambda c: True)
-        state = await self._search_state(query, point, vertical, sort, min_rating, price_levels, offers, top_rated,
-                                         pickup, max_delivery_fee, offset, limit, accept)
+        shop_task = self._grocery_ids(query, point, pickup) if vertical in ("all", "restaurants") else self._none()
+        state, shop = await asyncio.gather(self._search_state(query, point, vertical, sort, min_rating, price_levels, offers,
+                                                              top_rated, pickup, max_delivery_fee, offset, limit, accept),
+                                           shop_task)
         cards, next_offset = self._slice(state, offset, limit, accept)
         stores = []
         for card in cards:
             shaped = self._shape(card, image=include_image, coordinates=include_coordinates, fees=include_fees)
-            shaped["type"] = self._store_types.get(card["id"])
+            shaped["type"] = self._type_of(card["id"], shop, vertical)
             shaped["name_match"] = P.name_matches(query, card.get("name"))
             items = state["matched"].get(card["id"]) if include_items else None
             if items:
@@ -913,9 +985,9 @@ class UberEatsClient:
         """Aisle name and sub-aisle names of a catalogue section (one ~16 KB page, cached): the search answer only
         carries ids."""
         async def load():
-            known = self._aisle_modes.get(store_id)
+            known = self._aisle_modes.get(store_id, self._mode_prior)  # the form that worked last time, by default
             where = point or await self._store_point(store_id)  # the delivery point is enough: no store load
-            for collection in ([known, not known] if known is not None else [True, False]):
+            for collection in ([known, not known]):
                 filters = {"storeUuid": store_id, "sectionUuids": [section_id], "subsectionUuids": None,
                            "shouldReturnSegmentedControlData": True}
                 if collection:
@@ -925,7 +997,7 @@ class UberEatsClient:
                                       point=where, kind="catalog") or {}
                 title, subs = P.breadcrumb_title(data), {x["id"]: x["name"] for x in P.subcategories(data)}
                 if title or subs:
-                    self._aisle_modes[store_id] = collection
+                    self._aisle_modes[store_id] = self._mode_prior = collection
                     return {"name": title, "subs": subs}
             return {"name": None, "subs": {}}
 
@@ -937,11 +1009,21 @@ class UberEatsClient:
         if self._store_types.get(store_id) != "grocery":
             return
         wanted = [i for i in items if not i.get("category") and i.get("_section")]
+        if not wanted:
+            return
         counts: dict[str, int] = {}
         for item in wanted:
             counts[item["_section"]] = counts.get(item["_section"], 0) + 1
         top = sorted(counts, key=counts.get, reverse=True)[:cap]
-        infos = await asyncio.gather(*(self._section_info(store_id, sec, point) for sec in top), return_exceptions=True)
+        infos = []
+        if top and store_id not in self._aisle_modes and len(top) > 1:
+            # The right request form (with or without sectionTypes) differs per store: learn it on one section first,
+            # the others then take the right form at once instead of each paying for the wrong one.
+            infos.append((await asyncio.gather(self._section_info(store_id, top[0], point), return_exceptions=True))[0])
+            top_rest = top[1:]
+        else:
+            top_rest = top
+        infos += await asyncio.gather(*(self._section_info(store_id, sec, point) for sec in top_rest), return_exceptions=True)
         for sec, info in zip(top, infos):
             if isinstance(info, BaseException):
                 continue  # the products are still returned, just without their aisle
@@ -1155,7 +1237,17 @@ class UberEatsClient:
 
     # ---- dish / product across stores ---------------------------------------------------------
 
-    async def search_items(self, *, query: str, address: str, vertical: str = "all", stores: int = 10, per_store: int = 3,
+    async def search_items(self, **kwargs: Any) -> dict[str, Any]:
+        if self._heavy >= MAX_HEAVY:
+            raise UberEatsError("Trop de comparaisons en cours : chacune interroge Uber Eats une vingtaine de fois. "
+                                "Réessayer dans quelques secondes.", code="busy", status=503, retry_after=10)
+        self._heavy += 1
+        try:
+            return await self._search_items(**kwargs)
+        finally:
+            self._heavy -= 1
+
+    async def _search_items(self, *, query: str, address: str, vertical: str = "all", stores: int = 10, per_store: int = 3,
                            sort: str = "relevance", open_only: bool = True, pickup: bool = False,
                            price_min: float | None = None, price_max: float | None = None, include_image: bool = False,
                            store_query: str | None = None, store_ids: list[str] | None = None,
@@ -1167,6 +1259,7 @@ class UberEatsClient:
         point, location = await self.resolve(address)
         origin = (point["latitude"], point["longitude"])
         matched: dict[str, list] = {}
+        shop_ids: set[str] | None = None
         if store_ids:
             cards = []
             for raw in store_ids[:20]:
@@ -1176,6 +1269,10 @@ class UberEatsClient:
                     card["distance_km"] = _km(origin, self._store_points[sid])
                 cards.append(card)
         else:
+            shop = None
+            if vertical in ("all", "restaurants"):
+                shop = await self._grocery_ids(query if not store_query else store_query, point, pickup)
+
             def accept(card):
                 return (card["is_open"] or not open_only) and not (exclude_grocery and self._store_types.get(card["id"]) == "grocery")
 
@@ -1183,6 +1280,7 @@ class UberEatsClient:
                                              pickup, None, 0, stores, accept)
             cards, _ = self._slice(state, 0, stores, accept)
             matched = state["matched"]
+            shop_ids = shop
         results = await asyncio.gather(*(self._items_of(card, query, matched, point, vertical) for card in cards),
                                        return_exceptions=True)
         rows, failures, with_match, partial = [], 0, 0, 0
@@ -1205,7 +1303,7 @@ class UberEatsClient:
                 continue
             with_match += 1
             store_ref = {k: card.get(k) for k in ("id", "name", "url", "rating", "eta_min", "eta_max", "distance_km", "is_open")}
-            store_ref["type"] = self._store_types.get(card["id"])
+            store_ref["type"] = self._type_of(card["id"], shop_ids, vertical)
             for item in rank(ranked, sort)[:per_store]:
                 rows.append({**item, "store": {k: v for k, v in store_ref.items() if v is not None}})
         P.flag_suspect_unit_prices(rows)
@@ -1214,7 +1312,9 @@ class UberEatsClient:
         head: dict[str, list[dict]] = {}
         for row in rows[:NAMED_ROWS]:
             head.setdefault(row["store"]["id"], []).append(row)
-        await asyncio.gather(*(self._name_sections(sid, group, cap=2, point=point) for sid, group in head.items()))
+        wants_aisle = not fields or {"category", "subcategory"} & {f.strip() for f in fields.split(",")}
+        if wants_aisle:
+            await asyncio.gather(*(self._name_sections(sid, group, cap=1, point=point) for sid, group in head.items()))
         rows = [{**_public(r, description=False, image=include_image, fields=fields), "store": r["store"]} for r in rows]
         if failures and not rows and failures == len(cards):
             raise UberEatsError("Recherche dans les magasins impossible pour le moment.", code="upstream_unavailable",

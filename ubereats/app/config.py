@@ -51,8 +51,10 @@ class Settings(BaseSettings):
     proxy_dns_ttl: float = Field(default=900.0, ge=0, validation_alias="UBEREATS_PROXY_DNS_TTL")
     # Open the proxy connection (TLS) at startup so the first real call does not pay for it (~1 KB).
     warm_on_start: bool = Field(default=True, validation_alias="UBEREATS_WARM_ON_START")
-    connect_timeout: float = Field(default=5.0, gt=0, le=30, validation_alias="UBEREATS_CONNECT_TIMEOUT")
-    timeout: float = Field(default=15.0, gt=0, le=60, validation_alias="UBEREATS_TIMEOUT")
+    # A call still pending after this many seconds also starts on another IP, the first answer wins (0 disables).
+    hedge_after: float = Field(default=3.5, ge=0, le=30, validation_alias="UBEREATS_HEDGE_AFTER")
+    connect_timeout: float = Field(default=4.0, gt=0, le=30, validation_alias="UBEREATS_CONNECT_TIMEOUT")
+    timeout: float = Field(default=9.0, gt=0, le=60, validation_alias="UBEREATS_TIMEOUT")
     # Bound of one API call, retries included (Cloudflare cuts a request at 100 s).
     deadline: float = Field(default=35.0, gt=0, le=90, validation_alias="UBEREATS_DEADLINE")
     max_attempts: int = Field(default=3, ge=1, le=6, validation_alias="UBEREATS_MAX_ATTEMPTS")
