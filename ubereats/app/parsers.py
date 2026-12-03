@@ -91,7 +91,9 @@ def parse_count(value: Any) -> int | None:
 
 def fold(value: str | None) -> str:
     """Lower-case, accent-free form used for every local text match."""
-    value = unicodedata.normalize("NFKD", (value or "").casefold())
+    # ™ ® © would decompose into "tm"/"r": "BIG MAC™" must match "big mac".
+    value = re.sub(r"[\u2122\u00ae\u00a9]", "", (value or "")).casefold()
+    value = unicodedata.normalize("NFKD", value)
     return "".join(c for c in value if not unicodedata.combining(c))
 
 
@@ -184,7 +186,10 @@ def store_card(store: dict, locale: str = "fr") -> dict[str, Any]:
 
     offers = [t for t in (text(as_dict(s).get("text")) for s in as_list(store.get("signposts"))) if t]
     for label in (text(as_dict(b).get("text")) for b in as_list(store.get("meta2"))):
-        if label and label not in offers:
+        if label and re.search(r"^(ouvre|ferm|organisez)|organisez à l", label, re.I):
+            status.append(label)  # "Ouvre à 18:15 • Organisez à l'avance" is a state, not an offer
+            closed = closed or bool(re.match(r"ouvre|ferm", label, re.I))
+        elif label and label not in offers:
             offers.append(label)
     for endorsement in as_list(store.get("endorsements")):
         label = text(as_dict(endorsement).get("accessibilityText")) or rich_text(as_dict(endorsement).get("content"))
@@ -295,6 +300,21 @@ def _labels(row: dict) -> list[str]:
     return [label for label in dict.fromkeys(labels) if label and not re.search(r"\d+\s*%\s*\(", label)]
 
 
+_PACK_RE = re.compile(r"\((?:(\d+)\s*[x×]\s*)?(\d+(?:[.,]\d+)?)\s*(kg|g|l|cl|ml)\)", re.I)
+_MENU_RE = re.compile(r"\b(menus?|best of|maxi best|formules?|happy meal|box|duo|trio)\b", re.I)
+
+
+def unit_price(name: str | None, price: float | None) -> tuple[float, str] | None:
+    """'Nutella (825g)' at 8.56 -> (10.38, 'kg'). Only when the size is written in the name."""
+    match = _PACK_RE.search(name or "")
+    if not match or not price:
+        return None
+    qty = float(match.group(2).replace(",", ".")) * int(match.group(1) or 1)
+    unit = match.group(3).lower()
+    qty, base = {"g": (qty / 1000, "kg"), "kg": (qty, "kg"), "ml": (qty / 1000, "l"), "cl": (qty / 100, "l"), "l": (qty, "l")}[unit]
+    return (round(price / qty, 2), base) if qty > 0 else None
+
+
 def catalog_item(row: dict, category: str | None = None) -> dict[str, Any]:
     """One menu dish or grocery product. `section`/`subsection` are kept for /store/item (not exposed)."""
     row = as_dict(row)
@@ -302,10 +322,15 @@ def catalog_item(row: dict, category: str | None = None) -> dict[str, Any]:
     sold_out = bool(row.get("isSoldOut")) or row.get("isAvailable") is False
     tagline = text(as_dict(row.get("priceTagline")).get("text")) or ""
     calories = re.search(r"(\d[\d\s]*)\s*k?cal", tagline, re.I)
+    name, price = text(row.get("title")), money(row.get("price"))
+    per_unit = unit_price(name, price)
     return {
         "id": text(row.get("uuid")),
-        "name": text(row.get("title")),
-        "price": money(row.get("price")),
+        "name": name,
+        "price": price,
+        "unit_price": per_unit[0] if per_unit else None,
+        "unit": per_unit[1] if per_unit else None,
+        "kind": "menu" if _MENU_RE.search(f"{name or ''} {category or ''}") else None,
         "category": category,
         "description": text(row.get("itemDescription")),
         "labels": _labels(row) or None,
@@ -422,7 +447,7 @@ def store_bundle(store: dict, locale: str = "fr") -> dict[str, Any]:
                 if item["id"] not in items:
                     items[item["id"]] = item
                 ids.append(item["id"])
-            categories.append({"id": group["id"], "name": group["name"], "menu": menu_title, "item_count": len(ids),
+            categories.append({"id": group["id"], "name": group["name"] or "Sélection", "menu": menu_title, "item_count": len(ids),
                                "_items": ids})
     for name, item in featured:
         # A featured item that is in no real category (grocery storefront shelves) still counts.

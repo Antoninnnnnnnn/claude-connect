@@ -129,6 +129,8 @@ class SearchItemsQuery(Strict):
     open_only: bool = True
     mode: Literal["delivery", "pickup"] = "delivery"
     include_image: bool = False
+    store_query: str | None = Field(default=None, min_length=1, max_length=100, description="Choisit les magasins par cette recherche (nom d'enseigne, ex. « mcdonald's ») au lieu de `query`. Indispensable pour un produit propre à une enseigne.")
+    store_ids: str | None = Field(default=None, max_length=1500, description="Magasins précis à comparer (ids ou liens, séparés par des virgules) ; remplace la recherche de magasins.")
 
 
 # ---- response models -----------------------------------------------------------------------
@@ -143,6 +145,9 @@ class ItemSummary(BaseModel):
     id: str
     name: str | None = None
     price: float | None = Field(default=None, description="Prix affiché en euros, hors options et frais.")
+    unit_price: float | None = Field(default=None, description="Prix au kg ou au litre, calculé depuis la taille écrite dans le nom.")
+    unit: Literal["kg", "l"] | None = None
+    kind: Literal["menu"] | None = Field(default=None, description="menu : formule/menu composé ; absent pour un article à l'unité. Même nom, prix différents.")
     category: str | None = None
     description: str | None = None
     labels: list[str] | None = None
@@ -185,6 +190,7 @@ class SearchData(BaseModel):
 
 class StoresData(BaseModel):
     location: Location
+    note: str | None = None
     count: int
     next_offset: int | None = None
     stores: list[StoreCard]
@@ -353,3 +359,28 @@ class SearchItemsData(BaseModel):
 
 
 Choice.model_rebuild()
+
+
+# Fields shared by several queries that carry no per-class description.
+_DEFAULT_DESCRIPTIONS = {
+    "limit": "Nombre maximum de résultats renvoyés.",
+    "open_only": "Écarte les magasins fermés.",
+    "price_max": "Prix maximum en euros.",
+    "price_min": "Prix minimum en euros.",
+    "include_image": "Ajoute l'URL de l'image.",
+    "include_hours": "Ajoute les horaires par jour.",
+    "include_description": "Ajoute la description de chaque article (mettre false pour une longue liste).",
+    "sort": "Ordre des résultats.",
+    "mode": "delivery (livraison) ou pickup (à emporter).",
+    "vertical": "Type de magasin : all, restaurants, grocery (courses) ou alcohol.",
+    "stores": "Nombre de magasins interrogés.",
+    "per_store": "Articles gardés par magasin.",
+    "available_only": "Écarte les articles épuisés.",
+    "offset": "Valeur next_offset de la page précédente, à reprendre telle quelle.",
+}
+for _model in list(globals().values()):
+    if isinstance(_model, type) and issubclass(_model, BaseModel) and _model not in (BaseModel, Strict):
+        for _name, _field in _model.model_fields.items():
+            if not _field.description and _name in _DEFAULT_DESCRIPTIONS:
+                _field.description = _DEFAULT_DESCRIPTIONS[_name]
+        _model.model_rebuild(force=True)
