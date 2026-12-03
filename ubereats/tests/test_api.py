@@ -355,13 +355,15 @@ def test_trademark_signs_do_not_break_word_matching():
     assert P.terms("BIG MAC™ - Menu®") == ["big", "mac", "menu"]
 
 
-def test_price_sort_keeps_name_matches_first(make_api):
+def test_price_sort_runs_inside_each_match_level(make_api):
     _, api = make_api()
     items = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "sort": "price_asc"}).json()["data"]["items"]
-    flags = [("frite" in i["name"].lower()) for i in items]
-    assert flags == sorted(flags, reverse=True)  # every name match before any loosely related item
-    matched = [i["price"] for i in items if "frite" in i["name"].lower()]
-    assert matched == sorted(matched)
+    levels = [i["match"] for i in items]
+    assert levels == sorted(levels, key=["exact", "name", "partial", "related"].index)  # real fries before sauces
+    for level in set(levels):
+        prices = [i["price"] for i in items if i["match"] == level]
+        assert prices == sorted(prices)
+    assert items[0]["match"] == "exact" and "SAUCE" not in items[0]["name"]
 
 
 def test_unit_price_and_menu_kind():
@@ -465,12 +467,10 @@ def test_businesses_do_not_make_an_address_ambiguous(make_api):
     assert api.get("/stores", params={"address": "Rocques"}).status_code == 200
 
 
-def test_query_matching_ignores_unrelated_items_and_prices_stay_ordered(make_api):
+def test_query_matching_drops_unrelated_items_unless_asked(make_api):
     _, api = make_api()
-    data = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "sort": "price_asc"}).json()["data"]
-    assert data["items"] and all(i["match"] in ("exact", "partial") for i in data["items"])
-    prices = [i["price"] for i in data["items"]]
-    assert prices == sorted(prices)  # one continuous ordering among the matches
+    data = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "limit": 200}).json()["data"]
+    assert data["items"] and all(i["match"] != "related" for i in data["items"])
     related = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "include_related": True, "limit": 200}).json()["data"]
     assert related["count"] >= data["count"]
 
@@ -480,6 +480,9 @@ def test_typo_and_category_matching():
     assert P.match_level("pizza margherita", "MARGHARITA", "PIZZAS") == "partial"
     assert P.match_level("pizza margherita", "Pizza Margherita") == "exact"
     assert P.match_level("big mac", "Buffalo Burger", "Burgers") == "related"
+    assert P.match_level("lait", "Lait demi-écrémé (1L)") == "exact"
+    assert P.match_level("lait", "Riz au lait") == "name" and P.match_level("lait", "Fromage de chèvre au lait") == "name"
+    assert P.match_level("frites", "Sauce pour les frites") == "name" and P.match_level("frites", "Grande frite") == "exact"
 
 
 def test_item_gets_category_and_kind_from_the_menu(make_api):
@@ -536,3 +539,101 @@ def test_comparison_by_store_ids_runs_searches_in_parallel(make_api):
     assert data["stores_searched"] == 2 and client.rpcs().count("getInStoreSearchV1") == 2
     prices = [i["price"] for i in data["items"]]
     assert prices == sorted(prices, reverse=True)
+
+
+def test_unit_price_reads_sizes_anywhere_and_eggs_per_piece():
+    from app import parsers as P
+    assert P.unit_price("Lait viva 1l", 2.35) == (2.35, "l")
+    assert P.unit_price("Coca Zero 33cl", 1.5) == (4.55, "l")
+    assert P.unit_price("Coca (6 x 33cl)", 4.0) == (2.02, "l")
+    assert P.unit_price("Pâtes 500 g", 1.5) == (3.0, "kg")
+    assert P.unit_price("Oeufs frais (6)", 2.3) == (0.38, "piece") and P.unit_price("Oeufs x30", 6) == (0.2, "piece")
+    assert P.unit_price("Baguette", 1.1) is None
+
+
+def test_suspect_unit_price_is_flagged_and_sorted_last():
+    from app import parsers as P
+    from app.ue_client import rank
+    items = [{"name": n, "price": p, "unit_price": u, "unit": "l", "match": "exact"}
+             for n, p, u in [("a", 3.9, 3.9), ("b", 4.2, 4.2), ("c", 4.5, 4.5), ("d", 4.0, 4.0), ("six", 2.95, 0.49)]]
+    P.flag_suspect_unit_prices(items)
+    assert [i["name"] for i in items if i.get("unit_price_suspect")] == ["six"]
+    assert rank(items, "unit_price_asc")[-1]["name"] == "six"
+
+
+def test_unit_sort_groups_units_and_unit_filter(make_api):
+    from app.ue_client import rank
+    mixed = [{"unit": "kg", "unit_price": 4.11, "match": "exact"}, {"unit": "l", "unit_price": 4.19, "match": "exact"},
+             {"unit": "l", "unit_price": 1.2, "match": "exact"}]
+    assert [(i["unit"], i["unit_price"]) for i in rank(mixed, "unit_price_asc")] == [("kg", 4.11), ("l", 1.2), ("l", 4.19)]
+    _, api = make_api()
+    data = api.get("/store/items", params={"store": RESTAURANT_ID, "unit": "kg"}).json()["data"]
+    assert data["count"] == 0
+
+
+def test_fields_shrinks_items_and_hint_on_empty(make_api):
+    _, api = make_api()
+    data = api.get("/store/items", params={"store": RESTAURANT_ID, "limit": 3, "fields": "name,price"}).json()["data"]
+    assert all(set(i) <= {"id", "name", "price"} for i in data["items"])
+    assert "description" not in api.get("/store/items", params={"store": RESTAURANT_ID, "limit": 1}).json()["data"]["items"][0]
+    none = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "sushi", "address": ADDRESS}).json()["data"]
+    assert none["count"] == 0 and "include_related" in none["hint"]
+    empty = api.get("/search/items", params={"query": "zzzz", "address": ADDRESS, "store_ids": RESTAURANT_ID}).json()["data"]
+    assert empty["count"] == 0 and "include_related" in empty["hint"]
+    chain = api.get("/search/items", params={"query": "zzzz", "address": ADDRESS, "stores": 1}).json()["data"]
+    assert "store_query" in chain["hint"]
+
+
+def test_only_french_places_are_candidates(make_api):
+    rows = {"status": "success", "data": [
+        {"id": "j", "provider": "google_places", "addressLine1": "10 Rivoli Avenue", "addressLine2": "Spanish Town, Jamaïque", "categories": ["street"]},
+        {"id": "f", "provider": "google_places", "addressLine1": "10 Rue de Rivoli", "addressLine2": "Paris, France", "categories": ["street"]}]}
+    client, api = make_api(default_handler({"mapsSearchV1": rows}))
+    assert api.get("/stores", params={"address": "10 rue de Rivoli, Paris"}).status_code == 200
+    assert any(c["body"].get("placeId") == "f" for c in client.calls)
+    assert client.calls[0]["body"]["query"] == "10 rue de Rivoli, Paris, France"
+    listed = api.get("/address", params={"query": "rivoli"}).json()["data"]["addresses"]
+    assert [a["place_id"] for a in listed] == ["f"]
+
+
+def test_a_lone_place_name_with_a_postal_code_must_match_a_commune(make_api):
+    rows = {"status": "success", "data": [{"id": "r", "provider": "google_places", "addressLine1": "Route de Rocques",
+                                            "addressLine2": "Ouilly-le-Vicomte, France", "categories": ["route"]}]}
+    _, api = make_api(default_handler({"mapsSearchV1": rows}))
+    response = api.get("/stores", params={"address": "Rocques 14100"})
+    assert response.status_code == 422 and response.json()["code"] == "address_ambiguous"
+    assert api.get("/stores", params={"address": "Route de Rocques 14100 Ouilly-le-Vicomte"}).status_code == 200
+
+
+def test_open_at_uses_paris_hours(make_api):
+    _, api = make_api()
+    store = api.get("/store", params={"store": RESTAURANT_ID, "open_at": "mardi 12:00"}).json()["data"]
+    assert store["timezone"] == "Europe/Paris"
+    assert store["open_at_check"] == {"day": "mardi", "time": "12:00", "is_open": True}
+    assert api.get("/store", params={"store": RESTAURANT_ID, "open_at": "midi"}).status_code == 422
+
+
+def test_menu_duplicates_in_other_categories_are_marked_as_menu():
+    from app import parsers as P
+    raw = fixture("store_restaurant")["data"]
+    sections = next(iter(raw["catalogSectionsMap"].values()))
+    menus = next(s for s in sections if "MENUS BURGERS" in s["payload"]["standardItemsPayload"]["title"]["text"])
+    menu_row = menus["payload"]["standardItemsPayload"]["catalogItems"][0]
+    twin = dict(menu_row, uuid="99999999-0000-4000-8000-000000000000", title=menu_row["title"])
+    shelf = next(s for s in sections if s["type"] == "HORIZONTAL_GRID")
+    shelf["payload"]["standardItemsPayload"]["catalogItems"].append(twin)
+    bundle = P.store_bundle(raw)
+    assert bundle["items"][twin["uuid"]]["kind"] == "menu"
+    alone = dict(menu_row, uuid="88888888-0000-4000-8000-000000000000", price=menu_row["price"] - 300)
+    shelf["payload"]["standardItemsPayload"]["catalogItems"].append(alone)
+    assert P.store_bundle(raw)["items"][alone["uuid"]].get("kind") != "menu"  # same name, other price: a dish on its own
+
+
+def test_a_town_name_resolves_to_the_town(make_api):
+    rows = {"status": "success", "data": [
+        {"id": "town", "provider": "google_places", "addressLine1": "Lisieux", "addressLine2": "France", "categories": ["geography"]},
+        {"id": "biz", "provider": "google_places", "addressLine1": "France Travail", "addressLine2": "Avenue X, Lisieux, France", "categories": ["place"]}]}
+    client, api = make_api(default_handler({"mapsSearchV1": rows}))
+    assert api.get("/stores", params={"address": "Lisieux"}).status_code == 200
+    assert any(c["body"].get("placeId") == "town" for c in client.calls)
+    assert [a["place_id"] for a in api.get("/address", params={"query": "Lisieux"}).json()["data"]["addresses"]] == ["town"]

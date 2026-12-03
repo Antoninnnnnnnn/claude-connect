@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     port: int = Field(default=8097, validation_alias=AliasChoices("UBEREATS_PORT", "PORT"))
     # Market: site prefix sent as localeCode (fr, be, ch...). Prices come in the market currency.
     locale: str = Field(default="fr", validation_alias="UBEREATS_LOCALE")
+    # Country name as Uber writes it at the end of an address line: other countries' homonyms are discarded.
+    country_name: str = Field(default="France", validation_alias="UBEREATS_COUNTRY")
     accept_language: str = Field(default="fr-FR,fr;q=0.9", validation_alias="UBEREATS_ACCEPT_LANGUAGE")
 
     # --- network -----------------------------------------------------------------------------
