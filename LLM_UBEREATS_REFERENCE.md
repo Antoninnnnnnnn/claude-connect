@@ -1,17 +1,8 @@
 # Référence de l'API Uber Eats
 
-Paramètres, champs et exemples. La stratégie et les pièges sont dans `LLM_UBEREATS_USAGE.md` : lis-le d'abord. Le schéma exact est à `GET /openapi.json` et fait foi en cas d'écart.
+Paramètres, champs et exemples. La stratégie, la clé et la fonction `ue` sont dans `SKILL.md` : lis-le d'abord. Le schéma exact est à `GET /openapi.json` et fait foi en cas d'écart.
 
-Colle ceci une fois au début de la session ; `ue` encode les paramètres (`nom=valeur`) et envoie la clé :
-
-```bash
-K='<clé>'; H='https://<hôte-ubereats>'
-ue() { local p=$1; shift; local a=(); for kv in "$@"; do a+=(--data-urlencode "$kv"); done
-  curl -sS --connect-timeout 5 --max-time 60 -G -H "X-API-Key: $K" "${a[@]}" "$H$p"; }
-# ue /search query=sushi 'address=10 rue de Rivoli, Paris' limit=5 | jq -c '.data.stores[] | {name, eta_min, rating}'
-```
-
-Les exemples détaillés ci-dessous restent en `curl` complet ; avec `ue` ils s'écrivent en une ligne.
+Les exemples `curl` ci-dessous utilisent `$K` (clé) et `$H` (hôte) définis dans `SKILL.md`, ainsi que la fonction `ue` qui les écrit en une ligne.
 
 Succès : `{"ok":true,"data":{...}}`. Erreur : `{"ok":false,"error":"…","code":"…","retry_after":60,"candidates":[…]}` (`retry_after` et `candidates` seulement si utiles). Les champs absents ou inconnus sont omis.
 

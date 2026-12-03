@@ -9,7 +9,15 @@ Lecture seule, sans compte, aucune commande. Prix en euros, **hors frais de livr
 
 ## Comment l'appeler
 
-Appels HTTP depuis le terminal. `reference.md` donne l'hôte, la clé et une fonction shell `ue` à coller une fois au début : ensuite `ue /search query=sushi 'address=10 rue de Rivoli, Paris' limit=5 | jq …`. Les paramètres sont encodés pour toi ; ajoute `jq` pour ne garder que l'utile.
+Appels HTTP depuis le terminal. Colle ceci une fois au début de la session ; `ue` encode les paramètres (`nom=valeur`) et envoie la clé :
+
+```bash
+K='<clé>'; H='https://<hôte-ubereats>'
+ue() { local p=$1; shift; local a=(); for kv in "$@"; do a+=(--data-urlencode "$kv"); done
+  curl -sS --connect-timeout 5 --max-time 60 -G -H "X-API-Key: $K" "${a[@]}" "$H$p"; }
+```
+
+Exemple : `ue /search query=sushi 'address=10 rue de Rivoli, Paris' limit=5 | jq -c '.data.stores[] | {name, eta_min, rating}'`. Garde l'utile avec `jq`. Ne répète jamais la clé dans ta réponse à l'utilisateur.
 
 ## Règles
 
