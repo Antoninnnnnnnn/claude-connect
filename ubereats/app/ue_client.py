@@ -152,6 +152,12 @@ class UberEatsClient:
         self._store_points: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._aisle_modes: dict[str, bool] = {}
         self._mode_prior = True
+        # TLS/browser fingerprints, rotated over sessions. Uber's bot defence flags a fingerprint (not an IP): on 2026-12-03
+        # "chrome" got a reCAPTCHA on every call while firefox/safari passed, from fresh IPs and the server IP alike.
+        self._profiles = [p.strip() for p in settings.impersonate.split(",") if p.strip()] or ["firefox133"]
+        self._profile_rr = 0
+        self._suspect: dict[str, float] = {}
+        self._refusals: dict[str, list[float]] = {}
         self._store_types: OrderedDict[str, str] = OrderedDict()  # "grocery" | "restaurant", learnt from the products seen
         # Append-only store lists per (search, filters, address): pagination stays stable between calls.
         self._lists: OrderedDict[tuple, dict] = OrderedDict()
@@ -195,6 +201,7 @@ class UberEatsClient:
             "proxy_mode": "always" if self.settings.proxy_always else ("fallback" if self._pool else "direct"),
             "last_success_at": self._last_success_at,
             "last_error": self._last_error,
+            "fingerprints": {p: ("avoided" if self._suspect.get(p, 0.0) > time.monotonic() else "ok") for p in self._profiles},
             "cached_stores": len(self._stores),
             "traffic": dict(self._traffic),
             "proxy_pool": self._pool.stats(),
@@ -202,10 +209,36 @@ class UberEatsClient:
 
     # ---- transport -------------------------------------------------------------------------
 
+    def _profile_for_new_session(self) -> str:
+        now = time.monotonic()
+        usable = [p for p in self._profiles if self._suspect.get(p, 0.0) <= now] or self._profiles
+        self._profile_rr += 1
+        return usable[self._profile_rr % len(usable)]
+
     def _new_session(self, proxy: str | None) -> AsyncSession:
         # discard_cookies: the site pins filters and dining mode to its cookies; each call sends its own.
-        return AsyncSession(impersonate="chrome", proxy=proxy, max_clients=self.settings.max_concurrency, discard_cookies=True,
-                            timeout=(self.settings.connect_timeout, self.settings.timeout))
+        profile = self._profile_for_new_session()
+        session = AsyncSession(impersonate=profile, proxy=proxy, max_clients=self.settings.max_concurrency,
+                               discard_cookies=True, timeout=(self.settings.connect_timeout, self.settings.timeout))
+        session._ue_profile = profile
+        return session
+
+    def _note_profile_refusal(self, profile: str | None) -> None:
+        """Three refusals within two minutes: stop opening sessions with this fingerprint for ten minutes and let the
+        live ones go (they are replaced by sessions with the other fingerprints)."""
+        if not profile or len(self._profiles) < 2:
+            return
+        now = time.monotonic()
+        recent = [t for t in self._refusals.get(profile, []) if now - t < 120] + [now]
+        self._refusals[profile] = recent
+        if len(recent) >= 3 and self._suspect.get(profile, 0.0) <= now:
+            self._suspect[profile] = now + 600
+            logger.warning("ubereats: fingerprint %s refused %d times in 2 min, avoided for 10 min", profile, len(recent))
+            for line, session in list(self._sessions.items()):
+                if getattr(session, "_ue_profile", None) == profile:
+                    self._drop_session(line)
+            if self._direct is not None and getattr(self._direct, "_ue_profile", None) == profile:
+                self._direct = None
 
     async def _resolved(self, line: str) -> str:
         """Proxy URL with its host replaced by a cached IPv4: no DNS lookup on the hot path."""
@@ -250,10 +283,13 @@ class UberEatsClient:
                 line, wait = self._pool.acquire()
                 if wait > 0:
                     await asyncio.sleep(wait)
-                self._active.append(line)
-                self._uses[line] = 0
-                self._traffic["line_switches"] += 1
-            self._uses[line] += 1
+                # The pool hands out its idlest line, which may already be one of ours: never list a line twice (a
+                # second copy outlived its counters and made every later call fail with a KeyError).
+                if line not in self._active:
+                    self._active.append(line)
+                    self._uses[line] = 0
+                    self._traffic["line_switches"] += 1
+            self._uses[line] = self._uses.get(line, 0) + 1
             self._inflight[line] = self._inflight.get(line, 0) + 1
             session = self._sessions.get(line)
             if session is None:
@@ -266,15 +302,15 @@ class UberEatsClient:
 
     def _drop_session(self, line: str | None) -> None:
         session = self._sessions.pop(line, None) if line else None
-        if line in self._active:
-            self._active.remove(line)
-            self._uses.pop(line, None)
+        self._active[:] = [l for l in self._active if l != line]
+        self._uses.pop(line, None)
         if session is not None:
             loop = asyncio.get_running_loop()
             loop.call_later(30, lambda: loop.create_task(session.close()))
 
-    def _refused(self, line: str | None) -> None:
+    def _refused(self, line: str | None, profile: str | None = None) -> None:
         self._traffic["blocked"] += 1
+        self._note_profile_refusal(profile)
         if line is None:
             if self._pool:
                 if time.monotonic() >= self._proxy_until:
@@ -332,12 +368,12 @@ class UberEatsClient:
                     ms=(time.monotonic() - started) * 1000)
         status = response.status_code
         if status in (403, 429):
-            self._refused(line)
+            self._refused(line, getattr(session, "_ue_profile", None))
             raise _Blocked(f"HTTP {status}")
         if not raw.lstrip().startswith(b"{"):
             if status >= 500:
                 raise _Transient(f"HTTP {status}")
-            self._refused(line)
+            self._refused(line, getattr(session, "_ue_profile", None))
             raise _Blocked("HTML au lieu de JSON")
         try:
             data = json.loads(raw)
@@ -347,7 +383,7 @@ class UberEatsClient:
             raise _Transient("réponse inattendue")
         if as_bot := P.as_dict(P.as_dict(data.get("metadata")).get("botdefense")):
             if as_bot.get("state"):
-                self._refused(line)
+                self._refused(line, getattr(session, "_ue_profile", None))
                 raise _Blocked("reCAPTCHA")
         if line:
             self._pool.ok(line)
