@@ -55,7 +55,7 @@ def test_search_resolves_address_once_and_maps_filters(make_api):
     assert data["count"] == 3 and data["stores"][1]["is_open"] is False
     assert "status" not in data["stores"][0]  # None fields are dropped
     search = next(c for c in client.calls if c["rpc"] == "getSearchFeedV1")
-    assert search["body"]["pageInfo"] == {"offset": 0, "pageSize": 4}  # one slot for the "Meilleur résultat" header
+    assert search["body"]["pageInfo"] == {"offset": 0, "pageSize": 20}  # chunks of >= 20: later pages extend one list
     assert search["body"]["vertical"] == "ALL"
     filters = {f["uuid"]: [o["uuid"] for o in f["options"]] for f in search["body"]["sortAndFilters"]}
     assert filters["1c7cf7ef-730f-431f-9072-26bc39f7c021"] == ["5991d63c-4d42-46bc-8301-ce224557e615"]  # sort=rating
@@ -70,12 +70,32 @@ def test_search_resolves_address_once_and_maps_filters(make_api):
     assert client.rpcs().count("getSearchFeedV1") == 2
 
 
-def test_short_search_page_is_completed_once(make_api):
-    client, api = make_api()
-    data = api.get("/search", params={"query": "pizza", "address": ADDRESS, "limit": 5}).json()["data"]
-    pages = [c["body"]["pageInfo"] for c in client.calls if c["rpc"] == "getSearchFeedV1"]
-    assert pages == [{"offset": 0, "pageSize": 6}, {"offset": 80, "pageSize": 5}]  # 3 stores found, 2 missing + headers
-    assert data["count"] == 3 and data["next_offset"] == 80
+def test_pagination_extends_one_stable_list(make_api):
+    """Uber reorders between calls: pages must come from one cached list, no duplicates, no holes."""
+    cards = fixture("search_feed")["data"]["feedItems"]
+    served = []
+
+    def feed(call):
+        served.append(call["body"]["pageInfo"])
+        answer = fixture("search_feed")
+        offset = call["body"]["pageInfo"]["offset"]
+        items = []
+        for n in range(5):  # five distinct stores per upstream page
+            item = json.loads(json.dumps(cards[0]))
+            item["store"]["storeUuid"] = f"{offset + n:08d}-0000-4000-8000-000000000000"
+            items.append(item)
+        answer["data"]["feedItems"] = items
+        answer["data"]["meta"] = {"offset": offset + 5, "hasMore": offset + 5 < 10}
+        return answer
+
+    client, api = make_api(default_handler({"getSearchFeedV1": feed}))
+    first = api.get("/search", params={"query": "pizza", "address": ADDRESS, "limit": 3}).json()["data"]
+    second = api.get("/search", params={"query": "pizza", "address": ADDRESS, "limit": 3, "offset": first["next_offset"]}).json()["data"]
+    third = api.get("/search", params={"query": "pizza", "address": ADDRESS, "limit": 5, "offset": second["next_offset"]}).json()["data"]
+    ids = [s["id"] for page in (first, second, third) for s in page["stores"]]
+    assert ids == [f"{n:08d}-0000-4000-8000-000000000000" for n in range(10)]
+    assert "next_offset" not in third and first["fetched_at"] == second["fetched_at"]
+    assert served == [{"offset": 0, "pageSize": 20}, {"offset": 5, "pageSize": 20}]  # page 2 read from the list, not Uber
 
 
 def test_chain_search_keeps_other_locations_from_the_carousel(make_api):
@@ -104,11 +124,10 @@ def test_stores_always_send_a_sort_to_avoid_the_carousel_feed(make_api):
     assert response.status_code == 200, response.text
     call = next(c for c in client.calls if c["rpc"] == "getFeedV1")
     assert call["body"]["sortAndFilters"][0]["options"][0]["uuid"] == "3c7cf7ef-730f-431f-9072-26bc39f7c022"
-    assert call["body"]["pageInfo"]["pageSize"] == 10
+    assert call["body"]["pageInfo"]["pageSize"] == 20
     assert "uev2.diningMode=PICKUP" in call["cookie"]
     store = response.json()["data"]["stores"][0]
     assert store["latitude"] and store["distance_km"] is not None
-    assert response.json()["data"]["next_offset"]
 
 
 def test_grocery_search_returns_matched_products(make_api):
@@ -130,8 +149,9 @@ def test_categories_and_suggestions(make_api):
 
 def test_address_candidates(make_api):
     _, api = make_api()
-    data = api.get("/address", params={"query": "Place de la République Paris", "limit": 2}).json()["data"]
-    assert data["count"] == 2 and data["addresses"][0]["place_id"]
+    data = api.get("/address", params={"query": "Place de la République Paris", "limit": 5}).json()["data"]
+    assert data["count"] >= 1 and data["addresses"][0]["place_id"]
+    assert all("Vapes" not in (a["name"] or "") for a in data["addresses"])  # businesses are not addresses
 
 
 def test_unknown_address(make_api):
@@ -413,3 +433,106 @@ def test_mcp_tools_are_flat_and_light(make_api):
     result = call.json()["result"]
     assert "structuredContent" not in result and json.loads(result["content"][0]["text"])["stores"]
     assert api.post("/mcp", json={}, headers={"X-API-Key": "x"}).json()["code"] == "invalid_api_key"
+
+
+def maps(*rows):
+    return {"status": "success", "data": [{"id": f"p{n}", "provider": "google_places", "addressLine1": line1, "addressLine2": line2,
+                                           "categories": ["route", "street"]} for n, (line1, line2) in enumerate(rows)]}
+
+
+def test_address_without_commune_is_ambiguous_across_towns(make_api):
+    rows = maps(("Rue de la République", "Vanves, France"), ("Rue de la République", "Lisieux, France"), ("Rue de la République", "Lyon, France"))
+    client, api = make_api(default_handler({"mapsSearchV1": rows}))
+    response = api.get("/stores", params={"address": "rue de la République"})
+    assert response.status_code == 422 and response.json()["code"] == "address_ambiguous"
+    assert [c["address"] for c in response.json()["candidates"]][:2] == ["Vanves, France", "Lisieux, France"]
+    assert "getDeliveryLocationV1" not in client.rpcs()
+    assert api.get("/stores", params={"address": "rue de la République Lisieux"}).status_code == 200  # commune in the text
+    assert any(c["body"].get("placeId") == "p1" for c in client.calls)  # the Lisieux candidate, not the first one
+
+
+def test_place_id_is_accepted_as_address(make_api):
+    client, api = make_api()
+    assert api.get("/stores", params={"address": "place:ChIJabc"}).status_code == 200
+    assert "mapsSearchV1" not in client.rpcs() and client.calls[0]["body"]["placeId"] == "ChIJabc"
+
+
+def test_businesses_do_not_make_an_address_ambiguous(make_api):
+    rows = maps(("Rocques", "Calvados, France"))
+    rows["data"].append({"id": "x", "provider": "google_places", "addressLine1": "Rocques Marie-Christine",
+                         "addressLine2": "Paris, France", "categories": ["place"]})
+    _, api = make_api(default_handler({"mapsSearchV1": rows}))
+    assert api.get("/stores", params={"address": "Rocques"}).status_code == 200
+
+
+def test_query_matching_ignores_unrelated_items_and_prices_stay_ordered(make_api):
+    _, api = make_api()
+    data = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "sort": "price_asc"}).json()["data"]
+    assert data["items"] and all(i["match"] in ("exact", "partial") for i in data["items"])
+    prices = [i["price"] for i in data["items"]]
+    assert prices == sorted(prices)  # one continuous ordering among the matches
+    related = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "include_related": True, "limit": 200}).json()["data"]
+    assert related["count"] >= data["count"]
+
+
+def test_typo_and_category_matching():
+    from app import parsers as P
+    assert P.match_level("pizza margherita", "MARGHARITA", "PIZZAS") == "partial"
+    assert P.match_level("pizza margherita", "Pizza Margherita") == "exact"
+    assert P.match_level("big mac", "Buffalo Burger", "Burgers") == "related"
+
+
+def test_item_gets_category_and_kind_from_the_menu(make_api):
+    _, api = make_api()
+    listing = api.get("/store/items", params={"store": RESTAURANT_ID, "category": "menus burgers", "limit": 1}).json()["data"]
+    item_id = listing["items"][0]["id"]
+    detail = api.get("/store/item", params={"item": item_id, "store": RESTAURANT_ID}).json()["data"]["item"]
+    assert detail["kind"] == "menu" and detail["category"] == "NOS MENUS BURGERS"
+
+
+def test_store_items_with_a_query_never_build_a_fake_store_link(make_api):
+    _, api = make_api()
+    data = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "address": ADDRESS}).json()["data"]
+    assert "/store/store/" not in json.dumps(data) and data["store"] == {"id": RESTAURANT_ID}
+    api.get("/search", params={"query": "mcdonald's", "address": ADDRESS})
+    store_id = fixture("search_feed")["data"]["feedItems"][0]["store"]["storeUuid"]
+    header = api.get("/store/items", params={"store": store_id, "query": "frite", "address": ADDRESS}).json()["data"]["store"]
+    assert header["name"] and "/store/store/" not in header["url"]
+
+
+def test_fees_are_opt_in_and_filterable(make_api):
+    feed = fixture("search_feed")
+    feed["data"]["feedItems"][0]["store"]["meta"].append({"text": "Frais de livraison : 0,00 €", "badgeType": "FARE",
+                                                           "badgeData": {"fare": {"deliveryFee": "Frais de livraison : 0,00 €"}}})
+    client, api = make_api(default_handler({"getSearchFeedV1": feed}))
+    plain = api.get("/search", params={"query": "pizza", "address": ADDRESS}).json()["data"]
+    assert "delivery_fee" not in plain["stores"][0] and "fees_note" not in plain
+    fees = api.get("/search", params={"query": "pizza", "address": ADDRESS, "include_fees": True, "max_delivery_fee": 0}).json()["data"]
+    assert fees["stores"][0]["delivery_fee"] == 0.0 and "visiteurs sans compte" in fees["fees_note"]
+    sent = [c for c in client.calls if c["rpc"] == "getSearchFeedV1"][-1]["body"]["sortAndFilters"]
+    assert {"uuid": "2c7cf7ef-730f-431f-9072-27bc39f7c021", "options": [{"uuid": "2c7cf7ef-730f-431f-9072-26bc39f7c022"}]} in sent
+    assert api.get("/search", params={"query": "x", "address": ADDRESS, "max_delivery_fee": 1}).status_code == 422
+
+
+def test_rate_limit_per_key(make_api):
+    _, api = make_api(rate_limit=3)
+    codes = [api.get("/categories", params={"address": ADDRESS}).status_code for _ in range(4)]
+    assert codes == [200, 200, 200, 429]
+    assert api.get("/categories", params={"address": ADDRESS}).json()["code"] == "rate_limited"
+
+
+def test_skill_key_opens_http_but_not_mcp(make_api):
+    _, api = make_api(skill_key="skill-key")
+    assert api.get("/categories", params={"address": ADDRESS}, headers={"X-API-Key": "skill-key"}).status_code == 200
+    mcp = api.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                   headers={"X-API-Key": "skill-key", "Accept": "application/json, text/event-stream"})
+    assert mcp.status_code == 401
+
+
+def test_comparison_by_store_ids_runs_searches_in_parallel(make_api):
+    client, api = make_api()
+    ids = f"{RESTAURANT_ID},{GROCERY_ID}"
+    data = api.get("/search/items", params={"query": "frite", "address": ADDRESS, "store_ids": ids, "sort": "price_desc"}).json()["data"]
+    assert data["stores_searched"] == 2 and client.rpcs().count("getInStoreSearchV1") == 2
+    prices = [i["price"] for i in data["items"]]
+    assert prices == sorted(prices, reverse=True)

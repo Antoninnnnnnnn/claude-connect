@@ -4,7 +4,7 @@ Connecteur en lecture seule pour chercher sur Uber Eats (France par défaut) : m
 d'une adresse, cartes, rayons de supermarché, articles avec prix, options et suppléments,
 comparaison d'un plat entre plusieurs magasins. Aucune commande, aucun compte.
 
-Endpoints, paramètres et exemples pour l'assistant : [documentation de l'API](../LLM_UBEREATS_USAGE.md).
+Pour l'assistant : [stratégie, pièges et limites](../LLM_UBEREATS_USAGE.md) puis [référence des paramètres](../LLM_UBEREATS_REFERENCE.md). Chaque fichier a une copie `*.local.md` (ignorée par git) avec l'URL et la clé réelles ; la notice du connecteur MCP est dans `ubereats/CONNECTOR.local.md`.
 
 ## Installation
 
@@ -19,8 +19,9 @@ python3 -m venv .venv
 
 Dans le `.env` à la racine :
 
-- `UBEREATS_CONNECTOR_KEY` : clé réservée au connecteur (`openssl rand -hex 32`). Le endpoint
-  MCP n'accepte qu'elle ; l'API HTTP accepte aussi `API_KEY`.
+- `UBEREATS_CONNECTOR_KEY` : clé du connecteur MCP (`openssl rand -hex 32`) ; elle ouvre aussi l'API HTTP.
+- `UBEREATS_SKILL_KEY` : clé donnée aux assistants dans les fichiers `LLM_UBEREATS_*.md` (API HTTP seulement, jamais le MCP). Révocable seule.
+- `UBEREATS_RATE_LIMIT` : appels par minute et par clé (120 par défaut, 0 = illimité) : un client emballé ne peut pas brûler les IP du pool.
 - `UBEREATS_PROXY_ALWAYS=true` : tout passe par le pool de proxys (`PROXY_POOL_FILE`, sinon
   `UBEREATS_PROXY`), jamais par l'IP du serveur, même si le pool échoue (erreur `blocked` ou
   `no_proxy`). `false` : direct d'abord, pool pendant `UBEREATS_PROXY_COOLDOWN` s après un blocage.
@@ -69,8 +70,13 @@ Uber Eats refuse (403) les empreintes TLS non navigateur : `curl_cffi` imite Chr
   `/store/item` = un seul `getStoreV1`.
 - **Coordonnées mémorisées** : la recherche dans un magasin ou un rayon réutilise la position
   vue dans un résultat, sans recharger la fiche.
+- **Listes stables** : une recherche ou une liste de magasins est lue par morceaux d'au moins 20 et gardée 3 min ; les pages suivantes la prolongent au lieu de redemander à Uber, dont le classement change d'un appel à l'autre (doublons et trous).
+- **Parallélisme** : adresse et fiche magasin en parallèle ; une comparaison lance toutes ses recherches en magasin en même temps (jusqu'à `UBEREATS_MAX_CONCURRENCY`, 8) sur la même connexion chaude ; 10 magasins en ~1,5 s.
+- **Préchauffage** : la connexion TLS vers Uber est ouverte au démarrage (`UBEREATS_WARM_ON_START`).
 - Caches avec fusion des appels identiques simultanés ; réponses gzip/brotli.
 - Pas de cookie conservé (`discard_cookies`) : chaque appel envoie seulement ses filtres.
+
+Latences mesurées (proxy résidentiel) : en cache 3-10 ms ; recherche 1 s ; fiche magasin à froid 0,8 s ; première requête d'une adresse neuve 1,5-3 s (géocodage en deux appels + liste).
 
 Chaque requête vers Uber Eats et chaque réponse servie par le cache est journalisée dans
 `logs/traffic-*.jsonl` (`svc=ubereats`) : `python3 traffic_stats.py --svc ubereats`.

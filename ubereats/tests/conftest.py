@@ -112,7 +112,7 @@ def default_handler(overrides: dict | None = None):
 @pytest.fixture
 def settings() -> Settings:
     return Settings(_env_file=None, API_KEY="test-key", UBEREATS_CONNECTOR_KEY="connector-key",
-                    UBEREATS_PROXY_LINE_GAP=0, UBEREATS_PROXY_MAX_WAIT=0)
+                    UBEREATS_PROXY_LINE_GAP=0, UBEREATS_PROXY_MAX_WAIT=0, UBEREATS_WARM_ON_START=False)
 
 
 @pytest.fixture
