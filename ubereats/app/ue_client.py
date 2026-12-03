@@ -410,8 +410,19 @@ class UberEatsClient:
             return point, {"latitude": latlng[0], "longitude": latlng[1]}
 
         async def load():
-            rows = await self.rpc("mapsSearchV1", {"query": address}, kind="address") or []
-            hit = next((r for r in rows if isinstance(r, dict) and r.get("id")), None)
+            rows = [r for r in await self.rpc("mapsSearchV1", {"query": address}, kind="address") or []
+                    if isinstance(r, dict) and r.get("id")]
+            hit = rows[0] if rows else None
+            tail = [t for t in P.terms(address.rsplit(",", 1)[1]) if not t.isdigit()] if "," in address else []
+            if rows and tail:
+                # "Place X, Lisieux" must not resolve to a "Place X" in another town.
+                local = [r for r in rows if all(t in P.fold(f"{r.get('addressLine1')} {r.get('addressLine2')}") for t in tail)]
+                if not local:
+                    options = " | ".join(f"{r.get('addressLine1')}, {r.get('addressLine2')}" for r in rows[:5])
+                    raise UberEatsError(f"Adresse ambiguë : aucune proposition ne contient « {address.rsplit(',', 1)[1].strip()} ». "
+                                        f"Propositions : {options}. Précise la commune ou le code postal.",
+                                        code="address_ambiguous", status=422)
+                hit = local[0]
             if hit is None:
                 raise UberEatsError(f"Adresse introuvable : « {address} ».", code="address_not_found", status=404)
             data = await self.rpc("getDeliveryLocationV1", {"placeId": hit["id"], "provider": hit.get("provider") or "google_places",
@@ -465,7 +476,8 @@ class UberEatsClient:
         return cards
 
     async def _feed(self, rpc_name: str, body: dict, point: dict, pickup: bool, kind: str) -> dict:
-        key = (rpc_name, json.dumps(body, sort_keys=True), _point_key(point), pickup)
+        keyed = {**body, "userQuery": P.fold(body.get("userQuery")).strip()}  # "Pizza" and "pizza" share one call
+        key = (rpc_name, json.dumps(keyed, sort_keys=True), _point_key(point), pickup)
 
         async def load():
             return await self.rpc(rpc_name, body, point=point, pickup=pickup, kind=kind) or {}
@@ -551,8 +563,11 @@ class UberEatsClient:
                             include_coordinates=include_coordinates, origin=(point["latitude"], point["longitude"]))
         meta = P.as_dict(feed.get("meta"))
         has_more = bool(meta.get("hasMore")) and bool(P.as_list(feed.get("feedItems")))
+        note = None
+        if not cards and not offset and not (min_rating or price_levels or offers or top_rated or open_only):
+            note = "Aucun magasin ne livre cette adresse sur Uber Eats (zone non couverte) : vérifier l'adresse avec /address."
         return {"location": location, "count": len(cards), "next_offset": to_offset(meta) if has_more else None,
-                "stores": cards[:limit]}
+                "stores": cards[:limit], "note": note}
 
     async def categories(self, *, address: str) -> dict[str, Any]:
         point, location = await self.resolve(address)
@@ -759,9 +774,6 @@ class UberEatsClient:
             point = (await self.resolve(address))[0] if address else await self._store_point(store_id)
             grocery = bool(bundle and bundle["is_grocery"])
             items = await self._instore(store_id, query, point, grocery=grocery)
-            wanted = set(P.terms(query))
-            # The site's search is loose (descriptions, synonyms): items naming every term come first.
-            items = sorted(items, key=lambda i: 0 if wanted <= set(P.terms(i["name"])) else 1)
             out["query"] = query
             bundle = self._stores.get(store_id, (0, bundle))[1]
         else:
@@ -805,10 +817,7 @@ class UberEatsClient:
             items = [i for i in items if i.get("price") is not None and i["price"] <= price_max]
         if available_only:
             items = [i for i in items if not i.get("sold_out")]
-        if sort == "price_asc":
-            items = sorted(items, key=lambda i: (i.get("price") is None, i.get("price") or 0))
-        elif sort == "price_desc":
-            items = sorted(items, key=lambda i: (i.get("price") is None, -(i.get("price") or 0)))
+        items = rank(items, query, sort)  # query: name matches first, even with a price sort
         total = len(items)
         page = items[offset:offset + limit]
         more = offset + limit < total or has_more_upstream
@@ -859,18 +868,32 @@ class UberEatsClient:
 
     async def search_items(self, *, query: str, address: str, vertical: str = "all", stores: int = 5, per_store: int = 3,
                            sort: str = "relevance", open_only: bool = True, pickup: bool = False,
-                           price_max: float | None = None, include_image: bool = False) -> dict[str, Any]:
-        """Find a dish/product in the stores the global search returns, with each store's own prices."""
+                           price_max: float | None = None, include_image: bool = False,
+                           store_query: str | None = None, store_ids: list[str] | None = None) -> dict[str, Any]:
+        """Find a dish/product in stores chosen by `store_ids`, else by a search for `store_query` (a chain name),
+        else by the dish search itself, with each store's own prices."""
         point, location = await self.resolve(address)
-        body = {"userQuery": query, "sortAndFilters": [], "vertical": _VERTICALS[vertical], "searchSource": "SEARCH_SUGGESTION",
+        if store_ids:
+            ids = [self._store_id(i) for i in store_ids]
+            cards = [{"id": i} for i in ids]
+            matched: dict[str, list] = {}
+            feed = {}
+            origin = (point["latitude"], point["longitude"])
+            for card in cards:
+                known = self._store_points.get(card["id"])
+                if known:
+                    card["distance_km"] = _km(origin, known)
+            return await self._compare(query, location, cards, matched, point, vertical, per_store, sort, price_max, include_image)
+        body = {"userQuery": store_query or query, "sortAndFilters": [], "vertical": _VERTICALS[vertical], "searchSource": "SEARCH_SUGGESTION",
                 "displayType": "SEARCH_RESULTS", "searchType": "GLOBAL_SEARCH", "keyName": "", "cacheKey": "",
                 "recaptchaToken": "", "date": "", "startTime": 0, "endTime": 0, "pageInfo": {"offset": 0, "pageSize": min(80, stores * 3)}}
         feed = await self._feed("getSearchFeedV1", body, point, pickup, "search")
         origin = (point["latitude"], point["longitude"])
         cards = self._cards(feed, open_only=open_only, include_image=False, include_coordinates=False, origin=origin)[:stores]
-        matched = self._matched_items(feed)
-        wanted = set(P.terms(query))
+        matched = self._matched_items(feed) if not store_query else {}
+        return await self._compare(query, location, cards, matched, point, vertical, per_store, sort, price_max, include_image)
 
+    async def _compare(self, query, location, cards, matched, point, vertical, per_store, sort, price_max, include_image):
         async def items_of(card: dict) -> list[dict]:
             if matched.get(card["id"]):
                 return matched[card["id"]]
@@ -887,21 +910,41 @@ class UberEatsClient:
             if isinstance(found, BaseException):
                 failures += 1
                 continue
-            ranked = sorted(found, key=lambda i: 0 if wanted <= set(P.terms(i["name"])) else 1)
+            ranked = [i for i in rank(found, query, "relevance") if full_match(query, i["name"])] or rank(found, query, "relevance")
             if price_max is not None:
                 ranked = [i for i in ranked if i.get("price") is not None and i["price"] <= price_max]
             store_ref = {k: card.get(k) for k in ("id", "name", "url", "rating", "eta_min", "eta_max", "distance_km", "is_open")}
+            if not store_ref.get("name"):
+                held = self._stores.get(card["id"], (0, None))[1]
+                if held:
+                    store_ref.update(name=held["details"]["name"], url=held["details"]["url"])
             for item in ranked[:per_store]:
                 row = _public(item, description=False, image=include_image)
                 row.pop("category", None)
                 rows.append({**row, "store": {k: v for k, v in store_ref.items() if v is not None}})
         if sort == "price_asc":
-            rows.sort(key=lambda r: (r.get("price") is None, r.get("price") or 0))
+            rows.sort(key=lambda r: (not full_match(query, r["name"]), r.get("price") is None, r.get("price") or 0))
         if failures and not rows:
             raise UberEatsError("Recherche dans les magasins impossible pour le moment.", code="upstream_unavailable",
                                 status=502, retry_after=5)
         return {"query": query, "location": location, "stores_searched": len(cards), "failed_stores": failures or None,
                 "count": len(rows), "items": rows}
+
+
+def full_match(query: str, name: str | None) -> bool:
+    return set(P.terms(query)) <= set(P.terms(name))
+
+
+def rank(items: list[dict], query: str | None, sort: str) -> list[dict]:
+    """Items naming every query word first (Uber also returns related products); price sort inside each group."""
+    def price(i, sign=1):
+        return (i.get("price") is None, sign * (i.get("price") or 0))
+    full = (lambda i: not full_match(query, i["name"])) if query else (lambda i: False)
+    if sort == "price_asc":
+        return sorted(items, key=lambda i: (full(i), *price(i)))
+    if sort == "price_desc":
+        return sorted(items, key=lambda i: (full(i), *price(i, -1)))
+    return sorted(items, key=full)
 
 
 def to_offset(meta: dict) -> int | None:

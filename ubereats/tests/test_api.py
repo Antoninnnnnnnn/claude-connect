@@ -326,3 +326,90 @@ def test_aisle_request_mode_falls_back_and_is_remembered(make_api):
     assert first["count"] > 0 and sent == [True, False]
     api.get("/store/items", params={"store": GROCERY_ID, "category": "laitage", "subcategory": "lait"})
     assert sent[2:] == [False]  # aisle page from cache, sub-aisle in the remembered mode: no empty round trip
+
+
+# ---- relevance fixes ----------------------------------------------------------------------------
+
+def test_trademark_signs_do_not_break_word_matching():
+    from app import parsers as P
+    assert P.terms("BIG MAC™ - Menu®") == ["big", "mac", "menu"]
+
+
+def test_price_sort_keeps_name_matches_first(make_api):
+    _, api = make_api()
+    items = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "sort": "price_asc"}).json()["data"]["items"]
+    flags = [("frite" in i["name"].lower()) for i in items]
+    assert flags == sorted(flags, reverse=True)  # every name match before any loosely related item
+    matched = [i["price"] for i in items if "frite" in i["name"].lower()]
+    assert matched == sorted(matched)
+
+
+def test_unit_price_and_menu_kind():
+    from app import parsers as P
+    item = P.catalog_item({"uuid": "u", "title": "Nutella - Pâte à tartiner (825g)", "price": 856})
+    assert (item["unit_price"], item["unit"]) == (10.38, "kg")
+    assert P.catalog_item({"uuid": "u", "title": "Coca (6 x 33cl)", "price": 400})["unit_price"] == 2.02
+    assert P.catalog_item({"uuid": "u", "title": "MENU BIG MAC", "price": 1210})["kind"] == "menu"
+    assert P.catalog_item({"uuid": "u", "title": "BIG MAC", "price": 795})["kind"] is None
+
+
+def test_scheduling_text_is_a_status_not_an_offer():
+    from app import parsers as P
+    card = fixture("search_feed")["data"]["feedItems"][0]["store"]
+    card["meta2"] = [{"text": "Ouvre à 18:15 • Organisez à l'avance"}, {"text": "-20 %"}]
+    parsed = P.store_card(card)
+    assert "-20 %" in parsed["offers"] and not any("Ouvre" in o for o in parsed["offers"])
+    assert "Ouvre à 18:15" in parsed["status"] and parsed["is_open"] is False
+
+
+def test_geocoder_refuses_a_homonym_in_another_town(make_api):
+    maps = {"status": "success", "data": [{"id": "x1", "provider": "google_places", "addressLine1": "Place François Mitterrand",
+                                            "addressLine2": "Mézidon Vallée d'Auge, France"}]}
+    client, api = make_api(default_handler({"mapsSearchV1": maps}))
+    response = api.get("/stores", params={"address": "Place François Mitterrand, Lisieux"})
+    assert response.status_code == 422 and response.json()["code"] == "address_ambiguous"
+    assert "Mézidon" in response.json()["error"] and "getDeliveryLocationV1" not in client.rpcs()
+    ok = api.get("/stores", params={"address": "Place François Mitterrand, Mézidon, 14270"})
+    assert ok.status_code == 200
+
+
+def test_empty_zone_is_reported(make_api):
+    empty = {"status": "success", "data": {"feedItems": [], "meta": {"hasMore": False}}}
+    _, api = make_api(default_handler({"getFeedV1": empty}))
+    data = api.get("/stores", params={"address": ADDRESS}).json()["data"]
+    assert data["count"] == 0 and "zone non couverte" in data["note"]
+
+
+def test_search_is_case_insensitive_for_the_cache(make_api):
+    client, api = make_api()
+    api.get("/search", params={"query": "Pizza", "address": ADDRESS})
+    api.get("/search", params={"query": "pizza", "address": ADDRESS})
+    assert client.rpcs().count("getSearchFeedV1") == 2  # one page + its completion, not four
+
+
+def test_dish_comparison_picks_stores_by_chain_search(make_api):
+    client, api = make_api()
+    api.get("/search/items", params={"query": "frite", "address": ADDRESS, "store_query": "mcdonald's", "stores": 1})
+    search = next(c for c in client.calls if c["rpc"] == "getSearchFeedV1")
+    assert search["body"]["userQuery"] == "mcdonald's"
+    n = len(client.calls)
+    data = api.get("/search/items", params={"query": "frite", "address": ADDRESS, "store_ids": RESTAURANT_ID}).json()["data"]
+    assert data["stores_searched"] == 1 and data["items"][0]["store"]["id"] == RESTAURANT_ID
+    assert not any(c["rpc"] == "getSearchFeedV1" for c in client.calls[n:])
+
+
+def test_mcp_tools_are_flat_and_light(make_api):
+    _, api = make_api()
+    headers = {"X-API-Key": "connector-key", "Accept": "application/json, text/event-stream"}
+    listing = api.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=headers)
+    tools = {t["name"]: t for t in listing.json()["result"]["tools"]}
+    search = tools["ubereats_search"]
+    assert "outputSchema" not in search and "request" not in search["inputSchema"]["properties"]
+    assert set(search["inputSchema"]["required"]) == {"query", "address"}
+    assert all(p.get("description") for p in search["inputSchema"]["properties"].values())
+    assert len(json.dumps(listing.json())) < 30000
+    call = api.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "ubereats_search", "arguments": {"query": "pizza", "address": ADDRESS}}}, headers=headers)
+    result = call.json()["result"]
+    assert "structuredContent" not in result and json.loads(result["content"][0]["text"])["stores"]
+    assert api.post("/mcp", json={}, headers={"X-API-Key": "x"}).json()["code"] == "invalid_api_key"

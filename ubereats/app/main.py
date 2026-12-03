@@ -38,6 +38,7 @@ class Failure(BaseModel):
 def create_app(settings: Settings, client: UberEatsClient | None = None) -> FastAPI:
     ubereats = client if client is not None else UberEatsClient(settings)
     mcp = build_mcp(ubereats)
+    mcp._mcp_server.version = VERSION
     mcp_app = mcp.streamable_http_app()
 
     @asynccontextmanager
@@ -68,7 +69,8 @@ def create_app(settings: Settings, client: UberEatsClient | None = None) -> Fast
         async def __call__(self, scope, receive, send):
             request = Request(scope, receive)
             if not valid_key(request.headers.get("X-API-Key"), settings.connector_key):
-                response = JSONResponse({"detail": "Clé du connecteur Uber Eats invalide ou absente."}, status_code=401)
+                response = JSONResponse(Failure(error="Clé du connecteur Uber Eats invalide ou absente.", code="invalid_api_key")
+                                    .model_dump(exclude_none=True), status_code=401)
                 await response(scope, receive, send)
                 return
             await mcp_app(scope, receive, send)
