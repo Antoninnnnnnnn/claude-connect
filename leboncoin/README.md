@@ -8,6 +8,8 @@ La strategie principale interroge l'API JSON officielle de l'app mobile :
 Le scraping de `__NEXT_DATA__` sur les pages HTML a ete abandonne (une page pesait ~400 KB
 pour le meme resultat).
 
+Repli sur le site web (depuis le 3 decembre 2026) : DataDome a commence a repondre par un captcha a **toutes** les requetes `api.leboncoin.fr` de type application (quelles que soient l'IP et l'empreinte TLS, y compris depuis le serveur), alors que les pages du site restent accessibles. Quand l'API est refusee, le client lit `__NEXT_DATA__` de la page de recherche (`/recherche?...`, 35 annonces, ~1,2 Mo) ou de la page d'annonce (`/ad/collection/<id>`, ~0,7 Mo), qui portent les memes objets, puis n'essaie plus l'API pendant 10 minutes. `GET /health` indique `source: "api"` ou `"web_fallback"`. Cout reseau ~100 fois plus eleve par recherche tant que l'API est refusee.
+
 Points importants :
 
 - **Empreinte mobile obligatoire** : DataDome renvoie 403 aux profils TLS desktop. `LBC_IMPERSONATES` doit rester sur des profils mobiles (`safari_ios`, `chrome_android`, `firefox`).
