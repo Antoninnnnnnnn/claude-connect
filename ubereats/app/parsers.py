@@ -116,22 +116,32 @@ def _term_in(term: str, tokens: set[str]) -> bool:
     return False
 
 
+def _product_part(name: str | None) -> str:
+    """'Brand - Product (250g)' -> 'Product (250g)'."""
+    return (name or "").rsplit(" - ", 1)[-1]
+
+
 def match_level(query: str | None, name: str | None, category: str | None = None) -> str:
-    """exact: every query word is in the item name; partial: in name + category ("Pizzas" > "Margherita");
-    related: Uber returned it for another reason. Typo-tolerant."""
+    """exact: the product itself ("Lait demi-écrémé", "Grande frite": the name starts with the query or the query
+    is at least half of it); name: every word is in the name but it is another product ("Riz au lait",
+    "Sauce pour les frites"); partial: words split between name and category ("Margherita" in "Pizzas");
+    related: Uber returned it for another reason. Typo tolerant."""
     wanted = terms(query)
     if not wanted:
         return "exact"
     name_tokens = set(terms(name))
     if all(_term_in(t, name_tokens) for t in wanted):
-        return "exact"
+        product = terms(_product_part(name)) or terms(name)
+        starts = _term_in(wanted[0], {product[0]})
+        covered = sum(1 for t in product if any(_term_in(q, {t}) for q in wanted)) / max(len(product), 1)
+        return "exact" if starts or covered >= 0.5 else "name"
     both = name_tokens | set(terms(category))
     if all(_term_in(t, both) for t in wanted):
         return "partial"
     return "related"
 
 
-MATCH_RANK = {"exact": 0, "partial": 1, "related": 2}
+MATCH_RANK = {"exact": 0, "name": 1, "partial": 2, "related": 3}
 
 
 def clock(minutes: Any) -> str | None:
@@ -166,7 +176,7 @@ def _slug_from_action(action: str | None) -> str | None:
 # ---- addresses ---------------------------------------------------------------------------
 
 _ADDRESS_KINDS = {"route", "street", "segment", "locality", "premise", "street_address", "neighborhood", "postal_code",
-                  "address", "sublocality", "administrative_area_level_3"}
+                  "address", "geography", "sublocality", "administrative_area_level_3"}
 
 
 def is_address(row: dict) -> bool:
@@ -343,19 +353,41 @@ def _labels(row: dict) -> list[str]:
     return [label for label in dict.fromkeys(labels) if label and not re.search(r"\d+\s*%\s*\(", label)]
 
 
-_PACK_RE = re.compile(r"\((?:(\d+)\s*[x×]\s*)?(\d+(?:[.,]\d+)?)\s*(kg|g|l|cl|ml)\)", re.I)
+_SIZE_RE = re.compile(r"(?<![\w.,])(?:(\d+)\s*[x×]\s*)?(\d+(?:[.,]\d+)?)\s*(kg|g|ml|cl|l)(?![a-zA-Z])", re.I)
+_EGG_RE = re.compile(r"œuf|oeuf|egg", re.I)
+_COUNT_RE = re.compile(r"(?:\(|\bx|\bde\s)\s*(\d{1,3})\s*\)?(?!\s*(?:g|kg|ml|cl|l)\b)", re.I)
 _MENU_RE = re.compile(r"\b(menus?|best of|maxi best|formules?|happy meal|box|duo|trio)\b", re.I)
 
 
 def unit_price(name: str | None, price: float | None) -> tuple[float, str] | None:
-    """'Nutella (825g)' at 8.56 -> (10.38, 'kg'). Only when the size is written in the name."""
-    match = _PACK_RE.search(name or "")
-    if not match or not price:
+    """'Nutella (825g)' / 'Lait viva 1l' / 'Coca (6 x 33cl)' -> price per kg or l; eggs '(6)' -> per piece.
+    Only when the size is written in the name."""
+    if not price or not name:
         return None
-    qty = float(match.group(2).replace(",", ".")) * int(match.group(1) or 1)
-    unit = match.group(3).lower()
-    qty, base = {"g": (qty / 1000, "kg"), "kg": (qty, "kg"), "ml": (qty / 1000, "l"), "cl": (qty / 100, "l"), "l": (qty, "l")}[unit]
-    return (round(price / qty, 2), base) if qty > 0 else None
+    match = _SIZE_RE.search(name)
+    if match:
+        qty = float(match.group(2).replace(",", ".")) * int(match.group(1) or 1)
+        qty, base = {"g": (qty / 1000, "kg"), "kg": (qty, "kg"), "ml": (qty / 1000, "l"), "cl": (qty / 100, "l"),
+                     "l": (qty, "l")}[match.group(3).lower()]
+        return (round(price / qty, 2), base) if qty > 0 else None
+    if _EGG_RE.search(name):
+        count = _COUNT_RE.search(name)
+        if count and int(count.group(1)) > 0:
+            return round(price / int(count.group(1)), 2), "piece"
+    return None
+
+
+def flag_suspect_unit_prices(items: list[dict]) -> None:
+    """A unit price far under the median of its unit (a "6 x 1L" priced as one litre) is probably a labelling error."""
+    from statistics import median
+    by_unit: dict[str, list[float]] = {}
+    for item in items:
+        if item.get("unit_price") and item.get("unit"):
+            by_unit.setdefault(item["unit"], []).append(item["unit_price"])
+    for item in items:
+        values = by_unit.get(item.get("unit") or "", [])
+        if item.get("unit_price") and len(values) >= 4 and item["unit_price"] < 0.4 * median(values):
+            item["unit_price_suspect"] = True
 
 
 def catalog_item(row: dict, category: str | None = None) -> dict[str, Any]:
@@ -498,7 +530,7 @@ def store_bundle(store: dict, locale: str = "fr") -> dict[str, Any]:
             items[item["id"]] = item
             category = next((c for c in categories if c["name"] == name), None)
             if category is None:
-                category = {"id": None, "name": name, "menu": None, "item_count": 0, "_items": []}
+                category = {"id": None, "name": name or "Sélection", "menu": None, "item_count": 0, "_items": []}
                 categories.append(category)
             category["_items"].append(item["id"])
             category["item_count"] += 1
@@ -538,8 +570,20 @@ def store_bundle(store: dict, locale: str = "fr") -> dict[str, Any]:
                                    "service_fee": money(as_dict(store.get("fareInfo")).get("serviceFeeCents"))}.items()
                  if v is not None},
     }
+    # A dish sold alone and as a menu shares its name; the same dish listed again (Nouveautés...) with the menu's
+    # price is that menu even when its own category says nothing.
+    menu_keys = set()
+    for category in categories:
+        if _MENU_RE.search(category["name"] or ""):
+            for item_id in category["_items"]:
+                items[item_id]["kind"] = "menu"
+                menu_keys.add((fold(items[item_id]["name"]), items[item_id]["price"]))
+    for item in items.values():
+        if (fold(item["name"]), item["price"]) in menu_keys:
+            item["kind"] = "menu"
     is_grocery = bool(kind_info.get("isMultiLevel"))
     return {
+        "menu_keys": menu_keys,
         "details": details,
         "is_grocery": is_grocery,
         "aisles": grocery_aisles(store) if is_grocery else [],
@@ -597,3 +641,42 @@ def item_details(row: dict) -> dict[str, Any]:
         "options": _options(row.get("customizationsList")) or None,
     })
     return base
+
+
+_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+
+
+def day_index(label: str) -> int | None:
+    folded = fold(label).strip()
+    return next((i for i, d in enumerate(_DAYS) if folded.startswith(d[:3])), None)
+
+
+def _days_of(label: str) -> set[int]:
+    folded = fold(label)
+    if "tous" in folded:
+        return set(range(7))
+    days: set[int] = set()
+    for part in re.split(r",|\bet\b", folded):
+        bounds = [day_index(x) for x in part.split("-") if x.strip()]
+        if len(bounds) == 2 and None not in bounds:
+            start, end = bounds
+            days |= {(start + k) % 7 for k in range(((end - start) % 7) + 1)}
+        elif bounds and bounds[0] is not None:
+            days.add(bounds[0])
+    return days
+
+
+def open_at(hours: list[dict] | None, weekday: int, minutes: int) -> bool | None:
+    """Is the store open at this local weekday (0 = Monday) and minute of day? None when no hours are known."""
+    if not hours:
+        return None
+    def spans(day: int):
+        for row in hours:
+            if day in _days_of(row.get("days") or ""):
+                for span in row.get("hours") or []:
+                    start, end = span.split("-")
+                    yield (int(start[:2]) * 60 + int(start[3:]), int(end[:2]) * 60 + int(end[3:]))
+    for start, end in spans(weekday):
+        if (start <= minutes < end) or (end <= start and minutes >= start):
+            return True
+    return any(end < start and minutes < end for start, end in spans((weekday - 1) % 7))

@@ -106,6 +106,7 @@ class StoreQuery(Strict):
     include_image: bool = False
     fresh: bool = Field(default=False, description="Recharge la carte au lieu du cache de 30 min.")
     include_fees: bool = Field(default=False, description="Ajoute delivery_fee / service_fee quand Uber Eats les annonce (rare : voir fees_note).")
+    open_at: str | None = Field(default=None, max_length=30, description="Heure de Paris : « 23:00 » (aujourd'hui) ou « samedi 23:00 ». Ajoute open_at_check.is_open, calculé depuis les horaires.")
 
 
 class ItemsQuery(Strict):
@@ -120,9 +121,11 @@ class ItemsQuery(Strict):
     sort: Literal["menu", "price_asc", "price_desc", "unit_price_asc"] = Field(default="menu", description="menu (ordre de la carte ; avec query : meilleures correspondances d'abord), price_asc, price_desc, ou unit_price_asc (prix au kg/l, courses). Avec query, un tri par prix ne classe que les articles qui correspondent.")
     limit: int = Field(default=30, ge=1, le=200)
     offset: int = Field(default=0, ge=0, le=5000, description="Valeur `next_offset` de la page précédente.")
-    include_description: bool = True
+    include_description: bool = Field(default=False, description="Ajoute la description de chaque article (alourdit beaucoup une longue liste).")
     include_image: bool = False
     include_related: bool = Field(default=False, description="Avec query : garde aussi les articles que Uber Eats renvoie sans rapport (match=related).")
+    unit: Literal["kg", "l", "piece"] | None = Field(default=None, description="Garde les articles dont le prix unitaire est dans cette unité (courses : évite de mélanger du lait et du fromage).")
+    fields: str | None = Field(default=None, max_length=200, description="Champs à garder, séparés par des virgules (id toujours gardé) : ex. name,price,unit_price,match.")
 
 
 class ItemQuery(Strict):
@@ -135,9 +138,11 @@ class SearchItemsQuery(Strict):
     query: str = Field(min_length=1, max_length=100, description="Plat ou produit, ex. « big mac », « pad thaï », « coca 33cl ».")
     address: str = Field(min_length=2, max_length=200, description=ADDRESS_HELP)
     vertical: Literal["all", "restaurants", "grocery", "alcohol"] = "all"
-    stores: int = Field(default=5, ge=1, le=10, description="Nombre de magasins interrogés, dans l'ordre de la recherche Uber Eats (ignoré avec store_ids).")
+    stores: int = Field(default=10, ge=1, le=10, description="Nombre de magasins interrogés, dans l'ordre de la recherche Uber Eats (ignoré avec store_ids).")
     per_store: int = Field(default=3, ge=1, le=10, description="Articles gardés par magasin.")
-    sort: Literal["relevance", "price_asc", "price_desc", "unit_price_asc"] = Field(default="relevance", description="relevance (meilleures correspondances), price_asc, price_desc ou unit_price_asc (prix au kg/l).")
+    sort: Literal["relevance", "price_asc", "price_desc", "unit_price_asc"] = Field(default="relevance", description="relevance (meilleures correspondances), price_asc, price_desc ou unit_price_asc (prix au kg/l). Un tri par prix s'applique dans chaque niveau `match` (exact d'abord) sur tous les magasins ; unit_price_asc groupe par unité et met les prix suspects en dernier.")
+    unit: Literal["kg", "l", "piece"] | None = Field(default=None, description="Garde les articles dont le prix unitaire est dans cette unité.")
+    fields: str | None = Field(default=None, max_length=200, description="Champs à garder, séparés par des virgules (id et store toujours gardés) : ex. name,price,unit_price.")
     price_min: float | None = Field(default=None, ge=0, le=10000)
     price_max: float | None = Field(default=None, ge=0, le=10000)
     include_related: bool = Field(default=False, description="Garde aussi les articles sans rapport avec la recherche (match=related).")
@@ -160,9 +165,10 @@ class ItemSummary(BaseModel):
     id: str
     name: str | None = None
     price: float | None = Field(default=None, description="Prix affiché en euros, hors options et frais.")
-    match: Literal["exact", "partial", "related"] | None = Field(default=None, description="Avec une recherche : exact (le nom contient tous les mots), partial (nom + catégorie), related (renvoyé par Uber Eats sans rapport).")
-    unit_price: float | None = Field(default=None, description="Prix au kg ou au litre, calculé depuis la taille écrite dans le nom.")
-    unit: Literal["kg", "l"] | None = None
+    match: Literal["exact", "name", "partial", "related"] | None = Field(default=None, description="Avec une recherche : exact (c'est le produit : le nom commence par la requête ou en est au moins la moitié), name (le nom contient les mots mais c'est un autre produit : « riz au lait » pour « lait », « sauce pour les frites »), partial (mots répartis entre nom et catégorie), related (renvoyé par Uber Eats sans rapport).")
+    unit_price: float | None = Field(default=None, description="Prix au kg, au litre ou à la pièce (œufs), calculé depuis la taille écrite dans le nom (« 1l », « (825g) », « 6 x 33cl », « (6) »).")
+    unit: Literal["kg", "l", "piece"] | None = None
+    unit_price_suspect: bool | None = Field(default=None, description="true : prix unitaire très inférieur à la médiane de son unité (ex. « 6 x 1L » étiqueté comme 1 L) : probable erreur d'étiquetage, à signaler plutôt qu'à recommander.")
     kind: Literal["menu"] | None = Field(default=None, description="menu : formule/menu composé ; absent pour un article à l'unité. Même nom, prix différents.")
     category: str | None = None
     description: str | None = None
@@ -275,6 +281,12 @@ class Menu(BaseModel):
     hours: str | None = None
 
 
+class OpenCheck(BaseModel):
+    day: str
+    time: str
+    is_open: bool | None = Field(default=None, description="null : horaires inconnus.")
+
+
 class StoreData(BaseModel):
     id: str
     name: str | None = None
@@ -300,6 +312,8 @@ class StoreData(BaseModel):
     menus: list[Menu] | None = None
     image: str | None = None
     item_count: int
+    timezone: str | None = Field(default=None, description="Fuseau des horaires et de open_at (Europe/Paris).")
+    open_at_check: OpenCheck | None = None
     fetched_at: str | None = Field(default=None, description="Heure (UTC) de lecture de la fiche (cache 30 min) : is_open et status peuvent dater d'autant.")
     delivery_fee: float | None = None
     service_fee: float | None = None
@@ -319,6 +333,7 @@ class StoreRef(BaseModel):
 class ItemsData(BaseModel):
     store: StoreRef
     fetched_at: str | None = None
+    hint: str | None = None
     query: str | None = None
     category: Named | None = None
     subcategory: Named | None = None
@@ -380,6 +395,7 @@ class SearchItemsData(BaseModel):
     stores_searched: int
     stores_with_match: int | None = Field(default=None, description="Magasins où au moins un article correspond.")
     failed_stores: int | None = None
+    hint: str | None = None
     count: int
     items: list[FoundItem]
 

@@ -102,14 +102,22 @@ def _km(a: tuple[float, float], b: tuple[float, float]) -> float:
     return round(6371.0 * 2 * math.asin(math.sqrt(h)), 2)
 
 
-def _public(item: dict[str, Any], *, description: bool = True, image: bool = False) -> dict[str, Any]:
+def _pick(item: dict[str, Any], fields: str | None) -> dict[str, Any]:
+    """`fields=name,price,unit_price` keeps those (and the id) to shrink a long list."""
+    if not fields:
+        return item
+    wanted = {f.strip() for f in fields.split(",") if f.strip()} | {"id"}
+    return {k: v for k, v in item.items() if k in wanted}
+
+
+def _public(item: dict[str, Any], *, description: bool = True, image: bool = False, fields: str | None = None) -> dict[str, Any]:
     out = {k: v for k, v in item.items() if not k.startswith("_")}
     if not description:
         out.pop("description", None)
     if not image:
         out.pop("image", None)
         out.pop("images", None)
-    return out
+    return _pick(out, fields)
 
 
 class UberEatsClient:
@@ -419,13 +427,24 @@ class UberEatsClient:
 
     # ---- addresses ---------------------------------------------------------------------------
 
-    async def addresses(self, *, query: str, limit: int = 5) -> dict[str, Any]:
-        async def load():
-            return await self.rpc("mapsSearchV1", {"query": query}, kind="address") or []
+    def _in_country(self, rows: list[dict]) -> list[dict]:
+        """Only places of the configured market ("Rivoli Avenue, Spanish Town, Jamaïque" is not Paris)."""
+        country = P.fold(self.settings.country_name)
+        local = [r for r in rows if P.fold(r.get("addressLine2")).rstrip(" .").endswith(country)]
+        return local or rows
 
-        rows = await self._cached(("maps", P.fold(query).strip()), self.settings.address_ttl, load, kind="address")
-        rows = [r for r in rows if isinstance(r, dict) and r.get("id")]
-        rows = [r for r in rows if P.is_address(r)] or rows  # streets and towns, not businesses or people
+    def _maps_query(self, text: str) -> str:
+        return text if P.fold(self.settings.country_name) in P.fold(text) else f"{text}, {self.settings.country_name}"
+
+    async def _places(self, text: str) -> list[dict]:
+        async def load():
+            return await self.rpc("mapsSearchV1", {"query": self._maps_query(text)}, kind="address") or []
+
+        rows = await self._cached(("maps", P.fold(text).strip()), self.settings.address_ttl, load, kind="address")
+        return self._in_country([r for r in rows if isinstance(r, dict) and r.get("id")])
+
+    async def addresses(self, *, query: str, limit: int = 5) -> dict[str, Any]:
+        rows = [r for r in await self._places(query) if P.is_address(r)]  # streets and towns, not businesses or schools
         candidates = [P.address_candidate(r) for r in rows][:limit]
         return {"query": query, "count": len(candidates),
                 "addresses": [{k: v for k, v in c.items() if k != "provider"} for c in candidates]}
@@ -451,20 +470,30 @@ class UberEatsClient:
             if address.lower().startswith("place:"):
                 hit = {"id": address[6:].strip(), "provider": "google_places"}
             else:
-                rows = [r for r in await self.rpc("mapsSearchV1", {"query": address}, kind="address") or []
-                        if isinstance(r, dict) and r.get("id")]
+                rows = await self._places(address)
                 rows = [r for r in rows if P.is_address(r)] or rows
                 hit = rows[0] if rows else None
                 folded = P.fold(address)
                 tail = [t for t in P.terms(address.rsplit(",", 1)[1]) if not t.isdigit()] if "," in address else []
-                commune = lambda r: P.fold((r.get("addressLine2") or "").split(",")[0]).strip()  # noqa: E731
-                if rows and tail:
+                commune = lambda r: P.fold(r.get("addressLine1") if "geography" in {str(c).lower() for c in r.get("categories") or []}  # noqa: E731
+                                           else (r.get("addressLine2") or "").split(",")[0]).strip()
+                bare = " ".join(t for t in P.terms(re.sub(r"\b\d{5}\b", " ", address)) if not t.isdigit())
+                towns = [r for r in rows if "geography" in {str(c).lower() for c in r.get("categories") or []}
+                         and " ".join(P.terms(r.get("addressLine1"))) == bare]
+                if len(towns) == 1:
+                    hit = towns[0]  # the text is exactly a town's name: "Lisieux", "Rocques 14100"
+                elif rows and tail:
                     # "Place X, Lisieux" must not resolve to a "Place X" in another town.
                     local = [r for r in rows if all(t in P.fold(f"{r.get('addressLine1')} {r.get('addressLine2')}") for t in tail)]
                     if not local:
                         raise self._ambiguous(rows, f"aucune proposition ne contient « {address.rsplit(',', 1)[1].strip()} ».")
                     hit = local[0]
-                elif rows and not re.search(r"\b\d{5}\b", address):
+                elif rows and re.search(r"\b\d{5}\b", address):
+                    # "Rocques 14100": a lone place name must be the commune of a candidate, not just a street name.
+                    words = [t for t in P.terms(re.sub(r"\b\d{5}\b", " ", address)) if not t.isdigit()]
+                    if len(words) == 1 and not any(words[0] in commune(r) for r in rows):
+                        raise self._ambiguous(rows, f"aucune proposition n'est dans la commune « {words[0]} ».")
+                elif rows:
                     named = [r for r in rows if commune(r) and commune(r) in folded]
                     if named:
                         hit = named[0]
@@ -764,7 +793,8 @@ class UberEatsClient:
         return await self._cached(("store", store_id, now if force else 0), 0, load, kind="store")
 
     async def store(self, *, store: str, address: str | None = None, include_hours: bool = True,
-                    include_image: bool = False, fresh: bool = False, include_fees: bool = False) -> dict[str, Any]:
+                    include_image: bool = False, fresh: bool = False, include_fees: bool = False,
+                    open_at: str | None = None) -> dict[str, Any]:
         store_id = self._store_id(store)
         # Address lookup and store load do not depend on each other.
         located, bundle = await asyncio.gather(self.resolve(address) if address else self._none(), self._bundle(store_id, force=fresh))
@@ -772,6 +802,7 @@ class UberEatsClient:
         if located and details.get("latitude") is not None:
             origin = (located[0]["latitude"], located[0]["longitude"])
             details["distance_km"] = _km(origin, (details["latitude"], details["longitude"]))
+        check = self._open_check(details.get("hours"), open_at) if open_at else None
         if not include_hours:
             details.pop("hours", None)
         if not include_image:
@@ -781,7 +812,9 @@ class UberEatsClient:
             details.update(fees or {})
             details["fees_note"] = FEES_NOTE
         categories = [{k: v for k, v in c.items() if not k.startswith("_")} for c in bundle["categories"]]
-        out = {**details, "fetched_at": bundle.get("at"), "item_count": len(bundle["items"])}
+        out = {**details, "timezone": "Europe/Paris", "fetched_at": bundle.get("at"), "item_count": len(bundle["items"])}
+        if check:
+            out["open_at_check"] = check
         if bundle["is_grocery"]:
             out["aisles"] = bundle["aisles"]
             out["storefront"] = categories
@@ -790,6 +823,22 @@ class UberEatsClient:
         else:
             out["categories"] = categories
         return out
+
+    @staticmethod
+    def _open_check(hours: list[dict] | None, when: str) -> dict[str, Any]:
+        """`open_at` = "23:00" (today) or "samedi 23:00", in Paris time, against the store's weekly hours."""
+        from datetime import datetime as dt
+        from zoneinfo import ZoneInfo
+        match = re.fullmatch(r"\s*(?:([A-Za-zéèû]+)\s+)?(\d{1,2})[:h](\d{2})\s*", when or "")
+        if not match or int(match.group(2)) > 23 or int(match.group(3)) > 59:
+            raise UberEatsError("open_at : « 23:00 » ou « samedi 23:00 ».", code="invalid_parameter", status=422)
+        now = dt.now(ZoneInfo("Europe/Paris"))
+        weekday = P.day_index(match.group(1)) if match.group(1) else now.weekday()
+        if weekday is None:
+            raise UberEatsError("open_at : jour inconnu.", code="invalid_parameter", status=422)
+        minutes = int(match.group(2)) * 60 + int(match.group(3))
+        return {"day": P._DAYS[weekday], "time": f"{int(match.group(2)):02d}:{match.group(3)}",
+                "is_open": P.open_at(hours, weekday, minutes)}
 
     @staticmethod
     async def _none():
@@ -903,6 +952,12 @@ class UberEatsClient:
                 return items, subs, False
         return items, subs, True
 
+    def _mark_kinds(self, store_id: str, items: list[dict]) -> list[dict]:
+        """A dish found by an in-store search that shares name and price with a known menu is that menu."""
+        bundle = self._stores.get(store_id, (0, None))[1]
+        keys = bundle["menu_keys"] if bundle else set()
+        return [{**i, "kind": "menu"} if (P.fold(i.get("name")), i.get("price")) in keys else i for i in items]
+
     def _annotate(self, items: list[dict], query: str | None, include_related: bool) -> list[dict]:
         """Add `match` (exact / partial / related) for a text search and drop what Uber returned for other reasons."""
         if not query:
@@ -914,7 +969,8 @@ class UberEatsClient:
                           query: str | None = None, address: str | None = None, price_min: float | None = None,
                           price_max: float | None = None, available_only: bool = False, sort: str = "menu",
                           limit: int = 30, offset: int = 0, include_description: bool = True,
-                          include_image: bool = False, include_related: bool = False) -> dict[str, Any]:
+                          include_image: bool = False, include_related: bool = False, unit: str | None = None,
+                          fields: str | None = None) -> dict[str, Any]:
         store_id = self._store_id(store)
         out: dict[str, Any] = {}
         has_more_upstream = False
@@ -927,7 +983,7 @@ class UberEatsClient:
                 point = await self._store_point(store_id)
                 bundle = self._stores.get(store_id, (0, bundle))[1]
             items = await self._instore(store_id, query, point, grocery=bool(bundle and bundle["is_grocery"]))
-            items = self._annotate(items, query, include_related)
+            items = self._annotate(self._mark_kinds(store_id, items), query, include_related)
             out["query"] = query
         else:
             bundle = await self._bundle(store_id)
@@ -962,14 +1018,22 @@ class UberEatsClient:
             items = [i for i in items if i.get("price") is not None and i["price"] <= price_max]
         if available_only:
             items = [i for i in items if not i.get("sold_out")]
+        if unit:
+            items = [i for i in items if i.get("unit") == unit]
+        items = [dict(i) for i in items]
+        P.flag_suspect_unit_prices(items)
         items = rank(items, sort)
         total = len(items)
         page = items[offset:offset + limit]
         more = offset + limit < total or has_more_upstream
-        return {"store": self._store_header(store_id), **out, "fetched_at": bundle.get("at") if bundle else None,
+        hint = None
+        if not page and query:
+            hint = ("Aucun article ne correspond dans ce magasin : essaie un mot plus court, ou include_related=true "
+                    "pour voir ce qu'Uber Eats renvoie malgré tout.")
+        return {"store": self._store_header(store_id), **out, "hint": hint, "fetched_at": bundle.get("at") if bundle else None,
                 "total": total if not has_more_upstream else None, "count": len(page),
                 "next_offset": offset + len(page) if more and page else None,
-                "items": [_public(i, description=include_description, image=include_image) for i in page]}
+                "items": [_public(i, description=include_description, image=include_image, fields=fields) for i in page]}
 
     async def item(self, *, item: str, store: str | None = None, include_image: bool = False) -> dict[str, Any]:
         try:
@@ -1014,11 +1078,12 @@ class UberEatsClient:
 
     # ---- dish / product across stores ---------------------------------------------------------
 
-    async def search_items(self, *, query: str, address: str, vertical: str = "all", stores: int = 5, per_store: int = 3,
+    async def search_items(self, *, query: str, address: str, vertical: str = "all", stores: int = 10, per_store: int = 3,
                            sort: str = "relevance", open_only: bool = True, pickup: bool = False,
                            price_min: float | None = None, price_max: float | None = None, include_image: bool = False,
                            store_query: str | None = None, store_ids: list[str] | None = None,
-                           include_related: bool = False) -> dict[str, Any]:
+                           include_related: bool = False, unit: str | None = None,
+                           fields: str | None = None) -> dict[str, Any]:
         """Price of a dish/product in the stores `store_ids`, else those a search for `store_query` (a chain name) finds,
         else those the dish search itself finds."""
         point, location = await self.resolve(address)
@@ -1045,7 +1110,9 @@ class UberEatsClient:
             if isinstance(found, BaseException):
                 failures += 1
                 continue
-            ranked = self._annotate(found, query, include_related)
+            ranked = self._annotate(self._mark_kinds(card["id"], found), query, include_related)
+            if unit:
+                ranked = [i for i in ranked if i.get("unit") == unit]
             if price_min is not None:
                 ranked = [i for i in ranked if i.get("price") is not None and i["price"] >= price_min]
             if price_max is not None:
@@ -1054,16 +1121,19 @@ class UberEatsClient:
                 continue
             with_match += 1
             store_ref = {k: card.get(k) for k in ("id", "name", "url", "rating", "eta_min", "eta_max", "distance_km", "is_open")}
-            for item in rank(ranked, sort if sort != "relevance" else "relevance")[:per_store]:
-                row = _public(item, description=False, image=include_image)
-                row.pop("category", None)
-                rows.append({**row, "store": {k: v for k, v in store_ref.items() if v is not None}})
-        rows = rank(rows, sort)
-        if failures and not rows and failures == len(cards):
-            raise UberEatsError("Recherche dans les magasins impossible pour le moment.", code="upstream_unavailable",
-                                status=502, retry_after=5)
+            for item in rank(ranked, sort)[:per_store]:
+                rows.append({**item, "store": {k: v for k, v in store_ref.items() if v is not None}})
+        P.flag_suspect_unit_prices(rows)
+        rows = [{**_public(r, description=False, image=include_image, fields=fields), "store": r["store"]}
+                for r in rank(rows, sort)]
+        hint = None
+        if not rows:
+            hint = ("Aucun article trouvé dans ces magasins. Si le produit est propre à une enseigne, passe "
+                    "store_query=<enseigne> (ex. \"mcdonald's\") ou store_ids ; sinon élargis stores ou raccourcis la requête."
+                    if not (store_query or store_ids) else
+                    "Aucun article ne correspond dans ces magasins : raccourcis la requête ou essaie include_related=true.")
         return {"query": query, "location": location, "stores_searched": len(cards), "stores_with_match": with_match,
-                "failed_stores": failures or None, "count": len(rows), "items": rows}
+                "failed_stores": failures or None, "hint": hint, "count": len(rows), "items": rows}
 
     async def _items_of(self, card: dict, query: str, matched: dict, point: dict, vertical: str) -> list[dict]:
         if matched.get(card["id"]):
@@ -1077,24 +1147,22 @@ class UberEatsClient:
 
 
 def rank(items: list[dict], sort: str) -> list[dict]:
-    """Order items. `match` (exact, partial, related) comes first unless a price sort is asked: then the exact and
-    partial matches are one continuous price ordering and only unrelated leftovers (include_related) go last."""
-    def unrelated(i):
-        return i.get("match") == "related"
-
-    def by_match(i):
+    """Order items. Price sorts run inside each `match` level (exact first), so "Sauce pour les frites" at 0,30 € never
+    comes before real fries; unit price sorts also group by unit and put suspect unit prices last."""
+    def level(i):
         return P.MATCH_RANK.get(i.get("match"), 0)
 
     def price(i, sign=1):
         return i.get("price") is None, sign * (i.get("price") or 0)
 
     if sort == "price_asc":
-        return sorted(items, key=lambda i: (unrelated(i), *price(i)))
+        return sorted(items, key=lambda i: (level(i), *price(i)))
     if sort == "price_desc":
-        return sorted(items, key=lambda i: (unrelated(i), *price(i, -1)))
+        return sorted(items, key=lambda i: (level(i), *price(i, -1)))
     if sort == "unit_price_asc":
-        return sorted(items, key=lambda i: (unrelated(i), i.get("unit_price") is None, i.get("unit_price") or 0))
-    return sorted(items, key=by_match)
+        return sorted(items, key=lambda i: (level(i), i.get("unit_price") is None, bool(i.get("unit_price_suspect")),
+                                            i.get("unit") or "", i.get("unit_price") or 0))
+    return sorted(items, key=level)
 
 
 def to_offset(meta: dict) -> int | None:
