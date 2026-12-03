@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import random
@@ -32,6 +33,9 @@ LBC_API_HOST = "https://api.leboncoin.fr"
 SEARCH_ENDPOINT = f"{LBC_API_HOST}/finder/search"
 AD_ENDPOINT = f"{LBC_API_HOST}/api/adfinder/v1/classified/{{ad_id}}"
 FRONTEND_PAGE_SIZE = 35
+_NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
+# After a blocked API call the website pages answer instead; the API is not retried for this many seconds.
+WEB_FALLBACK_SECONDS = 600
 
 CATEGORY_ALIASES = {
     "mode": "72",
@@ -97,6 +101,7 @@ class LeboncoinClient:
         self._datadome_saved: dict[str | None, tuple[str, str, str]] = {}
         self._traffic = {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "line_switches": 0}
         self._next_data_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._web_until = 0.0  # while in the future, searches and ads are read from the website pages
         # One session (cookie jar + connection) per proxy line: cookies stay tied to the IP that minted them.
         self._sessions: dict[str | None, tuple[Any, float]] = {}
 
@@ -310,9 +315,92 @@ class LeboncoinClient:
         payload["limit_alu"] = 0  # drop sponsored "a la une" ads, they are never returned
         payload["disable_total"] = False
         payload.setdefault("filters", {}).setdefault("enums", {}).setdefault("ad_type", ["offer"])
-        data = self._request_json("POST", SEARCH_ENDPOINT, payload=payload)
+        data = self._api_or_web(
+            lambda: self._request_json("POST", SEARCH_ENDPOINT, payload=payload),
+            lambda: self._search_from_web(search_url, page_number, page_size),
+        )
         self._store_json(cache_key, data)
         return data
+
+    # ---- website fallback --------------------------------------------------------------------------------
+    # 2026-12-03: DataDome started answering api.leboncoin.fr with a captcha to every mobile-app style call, from any
+    # IP and any TLS fingerprint, while the website pages kept answering. The pages carry the same ad objects in
+    # __NEXT_DATA__ (1.2 MB per search page, 0.7 MB per ad instead of ~10 KB): used only while the API is refused.
+
+    def _api_or_web(self, api_call, web_call):
+        if time.monotonic() >= self._web_until:
+            try:
+                return api_call()
+            except LeboncoinError as exc:
+                if "blocked" not in str(exc):
+                    raise
+                logger.warning("leboncoin: API blocked, reading the website pages for %d s", WEB_FALLBACK_SECONDS)
+        data = web_call()
+        self._web_until = time.monotonic() + WEB_FALLBACK_SECONDS
+        return data
+
+    def web_fallback_active(self) -> bool:
+        return time.monotonic() < self._web_until
+
+    @staticmethod
+    def _with_page(url: str, page: int) -> str:
+        parts = urlparse(url)
+        query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "page"]
+        if page > 1:
+            query.append(("page", str(page)))
+        return urlunparse(parts._replace(query=urlencode(query)))
+
+    def _fetch_next_data(self, url: str) -> dict[str, Any]:
+        """GET a leboncoin.fr page and return its __NEXT_DATA__ (a different exit IP on each failed attempt)."""
+        last_error = None
+        for attempt in range(self.settings.lbc_max_retries + 3):
+            proxy = self._pick_proxy(attempt)
+            if proxy is None:
+                self._throttle()
+            session = requests.Session(impersonate="chrome_android")
+            if proxy:
+                session.proxies = {"http": proxy, "https": proxy}
+            started = time.monotonic()
+            try:
+                response = session.get(url, headers={"Accept-Language": "fr-FR,fr;q=0.9"},
+                                       timeout=(5, max(self.settings.lbc_timeout, 15)), allow_redirects=True)
+                self._count_traffic(response, url, proxy, time.monotonic() - started, kind="web")
+                if response.status_code in {404, 410}:
+                    raise LeboncoinNotFound("Leboncoin resource not found")
+                match = _NEXT_DATA_RE.search(response.text) if response.status_code == 200 else None
+                if match:
+                    self._pool.ok(proxy)
+                    return json.loads(match.group(1))
+                last_error = f"HTTP {response.status_code}" + (" captcha" if "captcha-delivery" in response.text else "")
+                if proxy is not None:
+                    self._rest_line(proxy, last_error)
+            except LeboncoinError:
+                raise
+            except Exception as exc:  # tarpitted exit, CONNECT refused, bad JSON...
+                last_error = f"{type(exc).__name__}: {str(exc)[:80]}"
+                log_traffic("leboncoin", "web", "error", 0, via=line_label(proxy), ms=(time.monotonic() - started) * 1000)
+                if proxy is not None:
+                    self._rest_line(proxy, type(exc).__name__)
+            finally:
+                session.close()
+            logger.warning("leboncoin web page attempt %s failed via %s: %s", attempt + 1, "proxy" if proxy else "direct", last_error)
+        raise LeboncoinError(f"Leboncoin web page failed after retries: {last_error}")
+
+    def _search_from_web(self, search_url: str, page_number: int, page_size: int) -> dict[str, Any]:
+        data = self._fetch_next_data(self._with_page(search_url, page_number))
+        found = ((data.get("props") or {}).get("pageProps") or {}).get("searchData")
+        if not isinstance(found, dict) or not isinstance(found.get("ads"), list):
+            raise LeboncoinError("Leboncoin web page carries no search data")
+        out = {k: found.get(k) for k in ("total", "total_all", "total_pro", "total_private", "total_shippable", "max_pages", "pivot")}
+        out["ads"] = found["ads"][:page_size]
+        return out
+
+    def _ad_from_web(self, ad_id: str) -> dict[str, Any]:
+        data = self._fetch_next_data(f"{LEBONCOIN_HOST}/ad/collection/{ad_id}")
+        ad = ((data.get("props") or {}).get("pageProps") or {}).get("ad")
+        if not isinstance(ad, dict) or not ad:
+            raise LeboncoinNotFound("Leboncoin resource not found")
+        return ad
 
     @staticmethod
     def _sanitize_payload(payload: dict[str, Any]) -> None:
@@ -345,7 +433,10 @@ class LeboncoinClient:
         if cached is not None:
             return cached
         try:
-            data = self._request_json("GET", AD_ENDPOINT.format(ad_id=ad_id), needs_cookie=True)
+            data = self._api_or_web(
+                lambda: self._request_json("GET", AD_ENDPOINT.format(ad_id=ad_id), needs_cookie=True),
+                lambda: self._ad_from_web(ad_id),
+            )
         except LeboncoinNotFound:
             with self._lock:
                 self._gone[ad_id] = time.time()

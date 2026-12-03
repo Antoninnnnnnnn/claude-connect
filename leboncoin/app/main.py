@@ -80,7 +80,8 @@ def require_api_key(
 async def health() -> dict[str, Any]:
     proxy_count = len(settings.proxy_urls())
     return {"ok": True, "data": {"status": "up", "proxy_configured": proxy_count > 0, "proxy_count": proxy_count,
-                                 "traffic": leboncoin.traffic(), "proxy_pool": leboncoin.pool_stats()}}
+                                 "traffic": leboncoin.traffic(), "proxy_pool": leboncoin.pool_stats(),
+                                 "source": "web_fallback" if leboncoin.web_fallback_active() else "api"}}
 
 
 @app.get("/metadata", dependencies=[Depends(require_api_key)])
