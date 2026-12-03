@@ -6,8 +6,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-ADDRESS_HELP = ("Adresse de livraison obligatoire : texte libre (« 10 rue de Rivoli, Paris ») ou coordonnées « lat,lng ». "
-                "Résolue une fois puis gardée en cache.")
+ADDRESS_HELP = ("Adresse de livraison obligatoire, avec la commune ou le code postal : texte libre (« 10 rue de Rivoli, Paris »), "
+                "coordonnées « lat,lng » (réutiliser latitude,longitude de `location` aux appels suivants) ou « place:<place_id> » "
+                "(champ place_id de /address). Une adresse sans commune renvoie address_ambiguous si plusieurs communes correspondent.")
 STORE_HELP = "Magasin : lien Uber Eats, id de 22 caractères du lien, ou uuid (champ `id` des résultats)."
 
 
@@ -34,12 +35,21 @@ class StoreFilters(Strict):
     offset: int = Field(default=0, ge=0, le=5000, description="Valeur `next_offset` de la page précédente.")
     include_image: bool = False
     include_coordinates: bool = Field(default=False, description="Ajoute latitude et longitude de chaque magasin.")
+    include_fees: bool = Field(default=False, description="Ajoute delivery_fee quand Uber Eats l'annonce (voir fees_note : rare, jamais pour les visiteurs sans compte).")
+    max_delivery_fee: float | None = Field(default=None, description="Seulement les magasins dont les frais de livraison sont <= 0, 2 ou 3 € (filtre Uber Eats).")
 
     @field_validator("min_rating")
     @classmethod
     def _rating(cls, value: float | None) -> float | None:
         if value is not None and value not in (3.0, 3.5, 4.0, 4.5, 5.0):
             raise ValueError("min_rating doit valoir 3, 3.5, 4, 4.5 ou 5")
+        return value
+
+    @field_validator("max_delivery_fee")
+    @classmethod
+    def _fee(cls, value: float | None) -> float | None:
+        if value is not None and value not in (0.0, 2.0, 3.0):
+            raise ValueError("max_delivery_fee doit valoir 0, 2 ou 3")
         return value
 
     @field_validator("price_level")
@@ -73,6 +83,7 @@ class SearchQuery(StoreFilters):
         default="all", description="all, restaurants, grocery (courses) ou alcohol. grocery/alcohol renvoient aussi les produits trouvés dans chaque magasin.")
     limit: int = Field(default=20, ge=1, le=80)
     include_items: bool = Field(default=True, description="Produits trouvés dans chaque magasin quand Uber Eats les fournit (courses, alcool).")
+    include_related: bool = Field(default=False, description="Garde aussi les produits que Uber Eats renvoie sans rapport avec la recherche (match=related).")
 
 
 class StoresQuery(StoreFilters):
@@ -94,6 +105,7 @@ class StoreQuery(Strict):
     include_hours: bool = True
     include_image: bool = False
     fresh: bool = Field(default=False, description="Recharge la carte au lieu du cache de 30 min.")
+    include_fees: bool = Field(default=False, description="Ajoute delivery_fee / service_fee quand Uber Eats les annonce (rare : voir fees_note).")
 
 
 class ItemsQuery(Strict):
@@ -105,11 +117,12 @@ class ItemsQuery(Strict):
     price_min: float | None = Field(default=None, ge=0, le=10000)
     price_max: float | None = Field(default=None, ge=0, le=10000)
     available_only: bool = Field(default=False, description="Écarte les articles épuisés.")
-    sort: Literal["menu", "price_asc", "price_desc"] = Field(default="menu", description="menu (ordre de la carte), price_asc ou price_desc.")
+    sort: Literal["menu", "price_asc", "price_desc", "unit_price_asc"] = Field(default="menu", description="menu (ordre de la carte ; avec query : meilleures correspondances d'abord), price_asc, price_desc, ou unit_price_asc (prix au kg/l, courses). Avec query, un tri par prix ne classe que les articles qui correspondent.")
     limit: int = Field(default=30, ge=1, le=200)
     offset: int = Field(default=0, ge=0, le=5000, description="Valeur `next_offset` de la page précédente.")
     include_description: bool = True
     include_image: bool = False
+    include_related: bool = Field(default=False, description="Avec query : garde aussi les articles que Uber Eats renvoie sans rapport (match=related).")
 
 
 class ItemQuery(Strict):
@@ -122,11 +135,13 @@ class SearchItemsQuery(Strict):
     query: str = Field(min_length=1, max_length=100, description="Plat ou produit, ex. « big mac », « pad thaï », « coca 33cl ».")
     address: str = Field(min_length=2, max_length=200, description=ADDRESS_HELP)
     vertical: Literal["all", "restaurants", "grocery", "alcohol"] = "all"
-    stores: int = Field(default=5, ge=1, le=10, description="Nombre de magasins interrogés, dans l'ordre de la recherche Uber Eats.")
+    stores: int = Field(default=5, ge=1, le=10, description="Nombre de magasins interrogés, dans l'ordre de la recherche Uber Eats (ignoré avec store_ids).")
     per_store: int = Field(default=3, ge=1, le=10, description="Articles gardés par magasin.")
-    sort: Literal["relevance", "price_asc"] = "relevance"
+    sort: Literal["relevance", "price_asc", "price_desc", "unit_price_asc"] = Field(default="relevance", description="relevance (meilleures correspondances), price_asc, price_desc ou unit_price_asc (prix au kg/l).")
+    price_min: float | None = Field(default=None, ge=0, le=10000)
     price_max: float | None = Field(default=None, ge=0, le=10000)
-    open_only: bool = True
+    include_related: bool = Field(default=False, description="Garde aussi les articles sans rapport avec la recherche (match=related).")
+    open_only: bool = Field(default=True, description="Ignore les magasins fermés (true par défaut ici, contrairement à /search : une comparaison de prix n'a pas de sens avec un magasin fermé).")
     mode: Literal["delivery", "pickup"] = "delivery"
     include_image: bool = False
     store_query: str | None = Field(default=None, min_length=1, max_length=100, description="Choisit les magasins par cette recherche (nom d'enseigne, ex. « mcdonald's ») au lieu de `query`. Indispensable pour un produit propre à une enseigne.")
@@ -145,6 +160,7 @@ class ItemSummary(BaseModel):
     id: str
     name: str | None = None
     price: float | None = Field(default=None, description="Prix affiché en euros, hors options et frais.")
+    match: Literal["exact", "partial", "related"] | None = Field(default=None, description="Avec une recherche : exact (le nom contient tous les mots), partial (nom + catégorie), related (renvoyé par Uber Eats sans rapport).")
     unit_price: float | None = Field(default=None, description="Prix au kg ou au litre, calculé depuis la taille écrite dans le nom.")
     unit: Literal["kg", "l"] | None = None
     kind: Literal["menu"] | None = Field(default=None, description="menu : formule/menu composé ; absent pour un article à l'unité. Même nom, prix différents.")
@@ -183,6 +199,8 @@ class StoreCard(BaseModel):
 class SearchData(BaseModel):
     query: str
     location: Location
+    fetched_at: str | None = Field(default=None, description="Heure (UTC) de lecture chez Uber Eats : les résultats sont gardés 3 min.")
+    fees_note: str | None = None
     count: int
     next_offset: int | None = None
     stores: list[StoreCard]
@@ -190,6 +208,8 @@ class SearchData(BaseModel):
 
 class StoresData(BaseModel):
     location: Location
+    fetched_at: str | None = None
+    fees_note: str | None = None
     note: str | None = None
     count: int
     next_offset: int | None = None
@@ -280,6 +300,10 @@ class StoreData(BaseModel):
     menus: list[Menu] | None = None
     image: str | None = None
     item_count: int
+    fetched_at: str | None = Field(default=None, description="Heure (UTC) de lecture de la fiche (cache 30 min) : is_open et status peuvent dater d'autant.")
+    delivery_fee: float | None = None
+    service_fee: float | None = None
+    fees_note: str | None = None
     categories: list[MenuCategory] | None = None
     aisles: list[Named] | None = None
     storefront: list[MenuCategory] | None = None
@@ -294,6 +318,7 @@ class StoreRef(BaseModel):
 
 class ItemsData(BaseModel):
     store: StoreRef
+    fetched_at: str | None = None
     query: str | None = None
     category: Named | None = None
     subcategory: Named | None = None
@@ -353,6 +378,7 @@ class SearchItemsData(BaseModel):
     query: str
     location: Location
     stores_searched: int
+    stores_with_match: int | None = Field(default=None, description="Magasins où au moins un article correspond.")
     failed_stores: int | None = None
     count: int
     items: list[FoundItem]

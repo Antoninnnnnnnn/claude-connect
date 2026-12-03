@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from typing import Any
 
 from app import refs
@@ -101,6 +102,38 @@ def terms(value: str | None) -> list[str]:
     return re.findall(r"[^\W_]+", fold(value))
 
 
+def _term_in(term: str, tokens: set[str]) -> bool:
+    """One query word against a set of name words: equal, plural, prefix, or a typo ("margharita")."""
+    base = term.rstrip("sx") if len(term) > 3 else term
+    for token in tokens:
+        other = token.rstrip("sx") if len(token) > 3 else token
+        if base == other:
+            return True
+        if len(base) >= 4 and len(other) >= 4 and (other.startswith(base) or base.startswith(other)):
+            return True
+        if len(base) >= 6 and len(other) >= 6 and SequenceMatcher(None, base, other).ratio() >= 0.8:
+            return True
+    return False
+
+
+def match_level(query: str | None, name: str | None, category: str | None = None) -> str:
+    """exact: every query word is in the item name; partial: in name + category ("Pizzas" > "Margherita");
+    related: Uber returned it for another reason. Typo-tolerant."""
+    wanted = terms(query)
+    if not wanted:
+        return "exact"
+    name_tokens = set(terms(name))
+    if all(_term_in(t, name_tokens) for t in wanted):
+        return "exact"
+    both = name_tokens | set(terms(category))
+    if all(_term_in(t, both) for t in wanted):
+        return "partial"
+    return "related"
+
+
+MATCH_RANK = {"exact": 0, "partial": 1, "related": 2}
+
+
 def clock(minutes: Any) -> str | None:
     minutes = to_int(minutes)
     if minutes is None or minutes < 0:
@@ -131,6 +164,16 @@ def _slug_from_action(action: str | None) -> str | None:
 
 
 # ---- addresses ---------------------------------------------------------------------------
+
+_ADDRESS_KINDS = {"route", "street", "segment", "locality", "premise", "street_address", "neighborhood", "postal_code",
+                  "address", "sublocality", "administrative_area_level_3"}
+
+
+def is_address(row: dict) -> bool:
+    """mapsSearchV1 also returns businesses and people ("Rocques Marie-Christine"): keep streets and towns."""
+    kinds = {str(c).lower() for c in as_list(as_dict(row).get("categories"))}
+    return bool(kinds & _ADDRESS_KINDS)
+
 
 def address_candidate(row: dict) -> dict[str, Any]:
     row = as_dict(row)
@@ -490,6 +533,10 @@ def store_bundle(store: dict, locale: str = "fr") -> dict[str, Any]:
         "menus": [{"id": mid, "name": text(m.get("title")), "hours": text(m.get("subtitle"))}
                   for mid, m in menus.items() if text(m.get("title"))] if multi_menu and not kind_info.get("isMultiLevel") else None,
         "image": best_image(store.get("heroImageUrls")),
+        # Anonymous visitors get null fees from Uber; kept only when it does announce them.
+        "fees": {k: v for k, v in {"delivery_fee": to_float(text(as_dict(store.get("fareBadge")).get("text"))),
+                                   "service_fee": money(as_dict(store.get("fareInfo")).get("serviceFeeCents"))}.items()
+                 if v is not None},
     }
     is_grocery = bool(kind_info.get("isMultiLevel"))
     return {

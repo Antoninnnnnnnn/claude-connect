@@ -1,5 +1,7 @@
 import logging
 import secrets
+import time
+from collections import deque
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
@@ -33,6 +35,7 @@ class Failure(BaseModel):
     error: str
     code: str
     retry_after: int | None = None
+    candidates: list[dict[str, Any]] | None = None
 
 
 def create_app(settings: Settings, client: UberEatsClient | None = None) -> FastAPI:
@@ -61,9 +64,28 @@ def create_app(settings: Settings, client: UberEatsClient | None = None) -> Fast
     def valid_key(supplied: str | None, configured: str) -> bool:
         return bool(supplied and configured and secrets.compare_digest(supplied.encode(), configured.encode()))
 
+    windows: dict[str, deque] = {}
+
+    def rate_limited(supplied: str) -> int | None:
+        """Seconds to wait when this key made more than `rate_limit` calls in the last minute."""
+        if not settings.rate_limit:
+            return None
+        now = time.monotonic()
+        window = windows.setdefault(supplied, deque())
+        while window and now - window[0] > 60:
+            window.popleft()
+        if len(window) >= settings.rate_limit:
+            return max(1, int(60 - (now - window[0])))
+        window.append(now)
+        return None
+
     async def require_api_key(supplied: Annotated[str | None, Security(key_header)]) -> None:
-        if not (valid_key(supplied, settings.connector_key) or valid_key(supplied, settings.api_key)):
+        if not any(valid_key(supplied, k) for k in (settings.connector_key, settings.skill_key, settings.api_key)):
             raise HTTPException(status_code=401, detail="Clé API invalide.")
+        wait = rate_limited(supplied)
+        if wait is not None:
+            raise UberEatsError("Trop d'appels avec cette clé : limite par minute atteinte.", code="rate_limited",
+                                status=429, retry_after=wait)
 
     class AuthenticatedMcp:
         async def __call__(self, scope, receive, send):
@@ -73,11 +95,18 @@ def create_app(settings: Settings, client: UberEatsClient | None = None) -> Fast
                                     .model_dump(exclude_none=True), status_code=401)
                 await response(scope, receive, send)
                 return
+            wait = rate_limited(request.headers.get("X-API-Key", ""))
+            if wait is not None:
+                response = JSONResponse(Failure(error="Trop d'appels avec cette clé : limite par minute atteinte.",
+                                                code="rate_limited", retry_after=wait).model_dump(exclude_none=True),
+                                        status_code=429, headers={"Retry-After": str(wait)})
+                await response(scope, receive, send)
+                return
             await mcp_app(scope, receive, send)
 
     @app.exception_handler(UberEatsError)
     async def ubereats_error_handler(_: Request, exc: UberEatsError) -> JSONResponse:
-        failure = Failure(error=str(exc), code=exc.code, retry_after=exc.retry_after)
+        failure = Failure(error=str(exc), code=exc.code, retry_after=exc.retry_after, candidates=exc.candidates)
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
         return JSONResponse(status_code=exc.status, content=failure.model_dump(exclude_none=True), headers=headers)
 
@@ -108,7 +137,7 @@ def create_app(settings: Settings, client: UberEatsClient | None = None) -> Fast
 
     auth = [Depends(require_api_key)]
     errors: dict[int | str, dict[str, Any]] = {
-        401: {"model": Failure}, 404: {"model": Failure}, 422: {"model": Failure}, 502: {"model": Failure},
+        401: {"model": Failure}, 404: {"model": Failure}, 422: {"model": Failure}, 429: {"model": Failure}, 502: {"model": Failure},
         503: {"model": Failure}, 504: {"model": Failure},
     }
     common = {"dependencies": auth, "responses": errors, "response_model_exclude_none": True}

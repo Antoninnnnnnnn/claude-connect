@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     api_key: str = Field(default="", repr=False, validation_alias="API_KEY")
     # Dedicated key for the MCP connector (Claude.ai custom connector). The HTTP API accepts it too.
     connector_key: str = Field(default="", repr=False, validation_alias="UBEREATS_CONNECTOR_KEY")
+    # Key handed to assistants through the skill files (HTTP API only, never the MCP endpoint): revocable on its own.
+    skill_key: str = Field(default="", repr=False, validation_alias="UBEREATS_SKILL_KEY")
+    # Calls per minute and per key (0 disables). One runaway client must not burn the proxy pool.
+    rate_limit: int = Field(default=120, ge=0, validation_alias="UBEREATS_RATE_LIMIT")
     public_url: AnyHttpUrl | None = Field(default=None, validation_alias="UBEREATS_PUBLIC_URL")
     # Loopback only: the service sits behind the local reverse proxy / tunnel.
     host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("UBEREATS_HOST", "HOST"))
@@ -43,6 +47,8 @@ class Settings(BaseSettings):
     proxy_sticky_ttl: float = Field(default=1740.0, ge=0, validation_alias="UBEREATS_PROXY_STICKY_TTL")
     # Proxy host name resolved once and cached: the local resolver sometimes takes >5 s or fails.
     proxy_dns_ttl: float = Field(default=900.0, ge=0, validation_alias="UBEREATS_PROXY_DNS_TTL")
+    # Open the proxy connection (TLS) at startup so the first real call does not pay for it (~1 KB).
+    warm_on_start: bool = Field(default=True, validation_alias="UBEREATS_WARM_ON_START")
     connect_timeout: float = Field(default=5.0, gt=0, le=30, validation_alias="UBEREATS_CONNECT_TIMEOUT")
     timeout: float = Field(default=15.0, gt=0, le=60, validation_alias="UBEREATS_TIMEOUT")
     # Bound of one API call, retries included (Cloudflare cuts a request at 100 s).
