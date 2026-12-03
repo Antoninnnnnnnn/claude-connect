@@ -108,7 +108,3 @@ Prix en euros. Pagination : repasse `next_offset` tel quel (un repère, pas un c
 ~/ue /search/items query='big mac' "store_query=mcdonald's" 'address=14100 Lisieux' sort=price_asc | jq -c '.data.items[] | {name, price, kind, magasin: .store.name, eta: .store.eta_min}'
 ~/ue /search/items query=lait vertical=grocery 'address=14100 Lisieux' sort=unit_price_asc unit=l | jq -c '.data.items[] | select(.unit_price_suspect | not) | {name, price, unit_price, magasin: .store.name}'
 ```
-
-## Réponse à l'utilisateur
-
-Donne : l'article, son prix, le magasin, le délai (`eta_min`-`eta_max`), la note, ouvert ou fermé, et le lien `url` (ouvre la page du magasin ou de l'article). Rappelle « hors frais de livraison ». Mentionne l'adresse comprise (`location.address`) si elle diffère de celle demandée.
