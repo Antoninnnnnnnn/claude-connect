@@ -204,7 +204,7 @@ def test_in_store_search_ranks_name_matches_first(make_api):
     assert "FRITE" in data["items"][0]["name"]
     call = next(c for c in client.calls if c["rpc"] == "getInStoreSearchV1")
     assert call["body"]["storeUUIDs"] == [RESTAURANT_ID] and call["point"]
-    assert "getStoreV1" not in client.rpcs()  # the address gave the point: no 60-90 KB store load
+    assert client.rpcs().count("getStoreV1") == 1  # loaded in parallel with the address: tells which dishes are menus
 
 
 def test_grocery_aisle_walks_pages_and_subaisles(make_api):
@@ -246,10 +246,11 @@ def test_search_items_fans_out_in_store_searches(make_api):
     assert prices == sorted(prices) and data["items"][0]["store"]["name"]
 
 
-def test_search_items_uses_products_already_in_grocery_results(make_api):
+def test_search_items_searches_every_catalogue_in_full(make_api):
     client, api = make_api(default_handler({"getSearchFeedV1": "search_grocery"}))
     data = api.get("/search/items", params={"query": "coca", "address": ADDRESS, "vertical": "grocery", "stores": 2}).json()["data"]
-    assert data["count"] >= 2 and "getInStoreSearchV1" not in client.rpcs()
+    assert client.rpcs().count("getInStoreSearchV1") == 2  # not just the products Uber shows in its results
+    assert data["coverage"] == "catalog" and data["stores_searched"] == 2
 
 
 # ---- network behaviour ---------------------------------------------------------------------------------
@@ -496,11 +497,8 @@ def test_item_gets_category_and_kind_from_the_menu(make_api):
 def test_store_items_with_a_query_never_build_a_fake_store_link(make_api):
     _, api = make_api()
     data = api.get("/store/items", params={"store": RESTAURANT_ID, "query": "frite", "address": ADDRESS}).json()["data"]
-    assert "/store/store/" not in json.dumps(data) and data["store"] == {"id": RESTAURANT_ID}
-    api.get("/search", params={"query": "mcdonald's", "address": ADDRESS})
-    store_id = fixture("search_feed")["data"]["feedItems"][0]["store"]["storeUuid"]
-    header = api.get("/store/items", params={"store": store_id, "query": "frite", "address": ADDRESS}).json()["data"]["store"]
-    assert header["name"] and "/store/store/" not in header["url"]
+    assert "/store/store/" not in json.dumps(data)
+    assert data["store"]["name"].startswith("McDonald") and data["store"]["url"].startswith("https://www.ubereats.com/fr/store/mcdonalds-")
 
 
 def test_fees_are_opt_in_and_filterable(make_api):
@@ -637,3 +635,137 @@ def test_a_town_name_resolves_to_the_town(make_api):
     assert api.get("/stores", params={"address": "Lisieux"}).status_code == 200
     assert any(c["body"].get("placeId") == "town" for c in client.calls)
     assert [a["place_id"] for a in api.get("/address", params={"query": "Lisieux"}).json()["data"]["addresses"]] == ["town"]
+
+
+
+# ---- 2026-12-03 review ----------------------------------------------------------------------------
+
+def test_failed_catalogue_search_falls_back_to_shown_products_and_says_so(make_api):
+    def handler(call):
+        if call["rpc"] == "getInStoreSearchV1":
+            return {"status": "failure", "data": {"message": "boom", "code": "500"}}
+        return default_handler({"getSearchFeedV1": "search_grocery"})(call)
+
+    _, api = make_api(handler)
+    data = api.get("/search/items", params={"query": "coca", "address": ADDRESS, "vertical": "grocery", "stores": 2}).json()["data"]
+    assert data["coverage"] == "partial" and data["count"] >= 1
+
+
+def test_ligature_is_sent_to_uber_and_matches_both_spellings(make_api):
+    from app import parsers as P
+    assert P.upstream_text("oeufs frais, boeuf, coeur") == "œufs frais, bœuf, cœur" and P.upstream_text("moelleux") == "moelleux"
+    assert P.match_level("oeufs", "L'Oeuf de nos Villages - Œufs frais (6)") == "exact"
+    assert P.match_level("œufs", "Oeufs bio gros x6") == "exact" and P.match_level("oeufs", "Boîte d'œufs (30)") == "exact"
+    client, api = make_api()
+    api.get("/search", params={"query": "oeufs", "address": ADDRESS})
+    assert [c for c in client.calls if c["rpc"] == "getSearchFeedV1"][0]["body"]["userQuery"] == "œufs"
+    api.get("/store/items", params={"store": RESTAURANT_ID, "query": "oeufs", "address": ADDRESS})
+    assert [c for c in client.calls if c["rpc"] == "getInStoreSearchV1"][-1]["body"]["userQuery"] == "œufs"
+
+
+def test_grocery_products_get_their_aisle_from_the_section_page(make_api):
+    search = fixture("instore_search")
+    for sections in search["data"]["catalogSectionsMap"].values():
+        for section in sections:
+            payload = section["payload"]["standardItemsPayload"]
+            payload["title"] = None
+            for item in payload["catalogItems"]:
+                item["sectionUuid"] = "11111111-1111-4111-8111-111111111111"
+                item["subsectionUuid"] = "22222222-2222-4222-8222-222222222222"
+                item["productInfo"] = {"productUuid": "p-" + item["uuid"]}  # a supermarket product
+    page = fixture("catalog_aisle")
+    crumb = lambda name: {"title": {"richTextElements": [{"text": {"text": {"text": name}}, "type": "text"}]}}  # noqa: E731
+    page["data"]["breadcrumbs"] = {"breadcrumbItems": [crumb("Laitage et Produits Frais"), crumb("Lait"), crumb("Beurres")]}  # aisle, then its sub-aisles
+    page["data"]["segmentedControlData"]["segmentedControlItems"].append(
+        {"uuid": "22222222-2222-4222-8222-222222222222", "title": {"richTextElements": [{"text": {"text": {"text": "Lait"}}, "type": "text"}]}})
+    client, api = make_api(default_handler({"getInStoreSearchV1": search, "getCatalogPresentationV2": page}))
+    data = api.get("/store/items", params={"store": GROCERY_ID, "query": "frite", "address": ADDRESS}).json()["data"]
+    assert data["items"] and all(i["category"] == "Laitage et Produits Frais" and i["subcategory"] == "Lait" for i in data["items"])
+    again = api.get("/store/items", params={"store": GROCERY_ID, "query": "frite", "address": ADDRESS, "limit": 2}).json()["data"]
+    assert all(i["category"] for i in again["items"])
+    sections = [c for c in client.calls if c["rpc"] == "getCatalogPresentationV2"]
+    assert len(sections) <= 2  # one distinct section: resolved once, then cached (second call may retry the other mode)
+
+
+def P_aisles(raw):
+    from app import parsers as P
+    return {a["id"]: a["name"] for a in P.store_bundle(raw)["aisles"]}
+
+
+def test_storefront_shelves_have_distinct_names_ids_and_items(make_api):
+    from app import parsers as P
+    raw = fixture("store_grocery")["data"]
+    sections = next(iter(raw["catalogSectionsMap"].values()))
+    shelf = next(s for s in sections if s["type"] == "HORIZONTAL_GRID")
+    for n in range(3):  # three untitled one-item shelves, as on Monop'
+        extra = json.loads(json.dumps(shelf))
+        extra["catalogSectionUUID"] = None
+        extra["payload"]["standardItemsPayload"]["title"] = None
+        extra["payload"]["standardItemsPayload"]["catalogItems"] = [dict(extra["payload"]["standardItemsPayload"]["catalogItems"][0], uuid=f"0000000{n}-0000-4000-8000-000000000000")]
+        sections.append(extra)
+    shelf["catalogSectionUUID"] = None
+    bundle = P.store_bundle(raw)
+    names = [c["name"] for c in bundle["categories"]]
+    ids = [c["id"] for c in bundle["categories"]]
+    assert all(ids) and len(ids) == len(set(ids)) and names.count("Sélection") == 1
+    selection = next(c for c in bundle["categories"] if c["name"] == "Sélection")
+    assert selection["item_count"] == len(selection["_items"]) >= 3
+
+
+def test_store_items_by_shelf_id_returns_the_shelf(make_api):
+    raw = fixture("store_grocery")
+    sections = next(iter(raw["data"]["catalogSectionsMap"].values()))
+    next(s for s in sections if s["type"] == "HORIZONTAL_GRID")["catalogSectionUUID"] = None
+    def handler(call):
+        return raw if call["rpc"] == "getStoreV1" else default_handler()(call)
+    _, api = make_api(handler)
+    store = api.get("/store", params={"store": GROCERY_ID}).json()["data"]
+    entry = store["storefront"][0]
+    assert entry["id"].startswith("shelf:") and entry["name"]
+    items = api.get("/store/items", params={"store": GROCERY_ID, "category": entry["id"]}).json()["data"]
+    assert items["count"] == entry["item_count"] > 0 and items["category"]["id"] == entry["id"]
+
+
+def test_open_at_accepts_french_times():
+    from app.ue_client import UberEatsClient
+    hours = [{"days": "Tous les jours", "hours": ["08:00-23:30"]}]
+    for text, expected in (("23h", "23:00"), ("23h30", "23:30"), ("9h", "09:00"), ("samedi 23h", "23:00"), ("23 h", "23:00"), ("23:00", "23:00")):
+        assert UberEatsClient._open_check(hours, text)["time"] == expected
+    assert UberEatsClient._open_check(hours, "samedi 23h")["day"] == "samedi"
+    for bad in ("9", "25h", "midi", "23h75"):
+        try:
+            UberEatsClient._open_check(hours, bad)
+            raise AssertionError(bad)
+        except Exception as exc:
+            assert getattr(exc, "code", "") == "invalid_parameter"
+
+
+def test_cuisine_queries_are_french_masculine():
+    from app import parsers as P
+    assert [P.cuisine_query(t) for t in ("Indienne", "Végétarienne", "Mexicaine", "Italienne", "Thaïlandaise", "Grecque", "Burgers", "Fast\xa0food", "Ailes de poulet")] == \
+        ["indien", "végétarien", "mexicain", "italien", "thaïlandais", "grec", "Burgers", "Fast food", "Ailes de poulet"]
+
+
+def test_hints_for_empty_address_and_unknown_fields(make_api):
+    _, api = make_api(default_handler({"mapsSearchV1": {"status": "success", "data": []}}))
+    data = api.get("/address", params={"query": "1 rue de la gare"}).json()["data"]
+    assert data["count"] == 0 and "commune" in data["hint"]
+    _, api = make_api()
+    items = api.get("/store/items", params={"store": RESTAURANT_ID, "limit": 2, "fields": "name,price,foo"}).json()["data"]
+    assert "foo" in items["hint"] and "unit_price" in items["hint"] and "name" not in items["hint"].split("Champs inconnus ignorés :")[1].split(".")[0]
+    assert "hint" not in api.get("/store/items", params={"store": RESTAURANT_ID, "limit": 2, "fields": "name,price"}).json()["data"]
+
+
+def test_store_type_name_match_and_exclude_grocery(make_api):
+    feed = fixture("search_grocery")  # two supermarkets with their products
+    for row in feed["data"]["feedItems"]:
+        for item in row["miniStoreWithItems"]["standardItemsPayload"]["catalogItems"]:
+            item["productInfo"] = {"productUuid": "p-" + item["uuid"]}
+    _, api = make_api(default_handler({"getSearchFeedV1": feed}))
+    stores = api.get("/search", params={"query": "coca", "address": ADDRESS, "vertical": "grocery"}).json()["data"]["stores"]
+    assert all(s["type"] == "grocery" for s in stores)
+    assert stores[0]["name_match"] is False
+    named = api.get("/search", params={"query": stores[0]["name"].split()[0], "address": ADDRESS, "vertical": "grocery"}).json()["data"]["stores"]
+    assert named[0]["name_match"] is True
+    both = api.get("/search/items", params={"query": "coca", "address": ADDRESS, "vertical": "grocery", "exclude_grocery": True}).json()["data"]
+    assert both["count"] == 0 and both["stores_searched"] == 0  # the supermarkets are left out, the list itself is Uber's

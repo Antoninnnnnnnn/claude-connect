@@ -106,7 +106,7 @@ class StoreQuery(Strict):
     include_image: bool = False
     fresh: bool = Field(default=False, description="Recharge la carte au lieu du cache de 30 min.")
     include_fees: bool = Field(default=False, description="Ajoute delivery_fee / service_fee quand Uber Eats les annonce (rare : voir fees_note).")
-    open_at: str | None = Field(default=None, max_length=30, description="Heure de Paris : « 23:00 » (aujourd'hui) ou « samedi 23:00 ». Ajoute open_at_check.is_open, calculé depuis les horaires.")
+    open_at: str | None = Field(default=None, max_length=30, description="Heure de Paris : « 23:00 », « 23h », « 23h30 » (aujourd'hui) ou « samedi 23h ». Ajoute open_at_check.is_open, calculé depuis les horaires.")
 
 
 class ItemsQuery(Strict):
@@ -146,6 +146,7 @@ class SearchItemsQuery(Strict):
     price_min: float | None = Field(default=None, ge=0, le=10000)
     price_max: float | None = Field(default=None, ge=0, le=10000)
     include_related: bool = Field(default=False, description="Garde aussi les articles sans rapport avec la recherche (match=related).")
+    exclude_grocery: bool = Field(default=False, description="Écarte les magasins de courses (supermarchés, épiceries) tout en gardant la liste de magasins d'Uber Eats : pour comparer un plat prêt à manger sans les frites surgelées. Le type vient des produits vus : un magasin de type inconnu est gardé.")
     open_only: bool = Field(default=True, description="Ignore les magasins fermés (true par défaut ici, contrairement à /search : une comparaison de prix n'a pas de sens avec un magasin fermé).")
     mode: Literal["delivery", "pickup"] = "delivery"
     include_image: bool = False
@@ -170,7 +171,8 @@ class ItemSummary(BaseModel):
     unit: Literal["kg", "l", "piece"] | None = None
     unit_price_suspect: bool | None = Field(default=None, description="true : prix unitaire très inférieur à la médiane de son unité (ex. « 6 x 1L » étiqueté comme 1 L) : probable erreur d'étiquetage, à signaler plutôt qu'à recommander.")
     kind: Literal["menu"] | None = Field(default=None, description="menu : formule/menu composé ; absent pour un article à l'unité. Même nom, prix différents.")
-    category: str | None = None
+    category: str | None = Field(default=None, description="Section de la carte (restaurant) ou rayon (supermarché). Courses : donné pour les articles renvoyés, jusqu'à 6 rayons par magasin (2 dans /search/items), sinon absent.")
+    subcategory: str | None = Field(default=None, description="Sous-rayon d'un supermarché, quand il est connu.")
     description: str | None = None
     labels: list[str] | None = None
     promotion: str | None = None
@@ -199,6 +201,8 @@ class StoreCard(BaseModel):
     image: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+    type: Literal["grocery", "restaurant"] | None = Field(default=None, description="grocery (courses) ou restaurant, quand les produits vus le montrent ; absent sinon.")
+    name_match: bool | None = Field(default=None, description="true si le nom du magasin contient les mots de la recherche (McDonald's dans McDonald's® (Lisieux)).")
     items: list[ItemSummary] | None = Field(default=None, description="Produits correspondant à la recherche dans ce magasin.")
 
 
@@ -230,6 +234,7 @@ class AddressCandidate(BaseModel):
 
 class AddressData(BaseModel):
     query: str
+    hint: str | None = None
     count: int
     addresses: list[AddressCandidate]
 
@@ -376,6 +381,7 @@ class ItemData(BaseModel):
 
 class ItemStore(BaseModel):
     id: str
+    type: Literal["grocery", "restaurant"] | None = None
     name: str | None = None
     url: str | None = None
     rating: float | None = None
@@ -394,6 +400,7 @@ class SearchItemsData(BaseModel):
     location: Location
     stores_searched: int
     stores_with_match: int | None = Field(default=None, description="Magasins où au moins un article correspond.")
+    coverage: Literal["catalog", "partial"] | None = Field(default=None, description="catalog : chaque magasin a été cherché dans tout son catalogue ; partial : au moins un magasin n'a donné que les produits montrés par Uber Eats (ou n'a pas répondu), le moins cher peut manquer.")
     failed_stores: int | None = None
     hint: str | None = None
     count: int
