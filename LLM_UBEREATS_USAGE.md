@@ -9,15 +9,19 @@ Lecture seule, sans compte, aucune commande. Prix en euros, **hors frais de livr
 
 ## Comment l'appeler
 
-Appels HTTP depuis le terminal. Colle ceci une fois au début de la session ; `ue` encode les paramètres (`nom=valeur`) et envoie la clé :
+Les fonctions et variables du terminal disparaissent entre deux commandes, mais les fichiers restent. Crée une fois le script `~/ue` (la commande ne fait rien s'il existe déjà), puis appelle `~/ue` dans chaque commande :
 
 ```bash
+test -x ~/ue || { cat > ~/ue <<'EOF'
+#!/bin/bash
 K='<clé>'; H='https://<hôte-ubereats>'
-ue() { local p=$1; shift; local a=(); for kv in "$@"; do a+=(--data-urlencode "$kv"); done
-  curl -sS --connect-timeout 5 --max-time 60 -G -H "X-API-Key: $K" "${a[@]}" "$H$p"; }
+p=$1; shift; a=(); for kv in "$@"; do a+=(--data-urlencode "$kv"); done
+exec curl -sS --connect-timeout 5 --max-time 60 -G -H "X-API-Key: $K" "${a[@]}" "$H$p"
+EOF
+chmod +x ~/ue; }
 ```
 
-Exemple : `ue /search query=sushi 'address=10 rue de Rivoli, Paris' limit=5 | jq -c '.data.stores[] | {name, eta_min, rating}'`. Garde l'utile avec `jq`. Ne répète jamais la clé dans ta réponse à l'utilisateur.
+Exemple : `~/ue /search query=sushi 'address=10 rue de Rivoli, Paris' limit=5 | jq -c '.data.stores[] | {name, eta_min, rating}'`. Garde l'utile avec `jq`. Ne répète jamais la clé dans ta réponse à l'utilisateur.
 
 ## Règles
 
@@ -38,7 +42,8 @@ Exemple : `ue /search query=sushi 'address=10 rue de Rivoli, Paris' limit=5 | jq
 | Que propose ce restaurant ? | `/store`, puis `/store/items?category=<nom>`. Si tu ne connais pas le nom exact de la catégorie (« menu enfant » est « NOTRE MENU HAPPY MEAL™ » à Lisieux), utilise `query` plutôt que `category`. |
 | Combien coûte un plat, avec ses options ? | `/store/items?query=…` puis `/store/item` : prix de l'article + `extra_price` des choix. |
 | Du lait, des courses, sans magasin précis | `/search/items?query=lait&vertical=grocery&sort=unit_price_asc&unit=l&stores=10` : un seul appel. Passe par `/search?query=carrefour&vertical=grocery` puis `/store/items?query=…` seulement si l'utilisateur a nommé l'enseigne. |
-| Le moins cher près de moi (plat d'une enseigne) | `/search/items?query=big mac&store_query=mcdonald's&sort=price_asc&stores=10`. Un produit propre à une enseigne **exige** `store_query` (ou `store_ids`). |
+| Le moins cher près de moi (plat d'une enseigne) | `/search/items?query=big mac&store_query=mcdonald's&vertical=restaurants&sort=price_asc&stores=10`. Un produit propre à une enseigne **exige** `store_query` (ou `store_ids`). |
+| Un plat à comparer (frites, pizza, burger) | `/search/items?query=…&vertical=restaurants&sort=price_asc&stores=10`. **Toujours `vertical=restaurants` pour un plat prêt à manger** : sans lui, les produits de supermarché (frites surgelées à 1,95 €) passent devant. |
 | Comparer largement (plus de 10 magasins) | `/search?limit=40`, puis `/search/items` avec `store_ids` par lots de 20, en parallèle. |
 | Un surnom d'enseigne (« mcdo », « BK ») | `/suggestions?query=mcdo` : ne garde que `type: "store"` (le reste est du bruit de recherches). |
 | Idées de cuisine | `/categories` |
@@ -68,7 +73,7 @@ Exemple : `ue /search query=sushi 'address=10 rue de Rivoli, Paris' limit=5 | jq
 
 ## Paramètres (essentiels)
 
-Tous en `GET`, réponses `{"ok":true,"data":…}` ou `{"ok":false,"error":"…","code":"…"}`. Champs absents = omis. `address` partout où une recherche est géographique. Pour le détail exhaustif d'un paramètre : `ue /openapi.json | jq '.paths["/search"].get.parameters[] | {name, description}'` (remplace `/search` par l'endpoint).
+Tous en `GET`, réponses `{"ok":true,"data":…}` ou `{"ok":false,"error":"…","code":"…"}`. Champs absents = omis. `address` partout où une recherche est géographique. Pour le détail exhaustif d'un paramètre : `~/ue /openapi.json | jq '.paths["/search"].get.parameters[] | {name, description}'` (remplace `/search` par l'endpoint).
 
 | Endpoint | Paramètres | Renvoie |
 |---|---|---|
@@ -97,9 +102,9 @@ Prix en euros. Pagination : repasse `next_offset` tel quel (un repère, pas un c
 ## Raccourcir les réponses
 
 ```bash
-ue /store/items store=$STORE limit=100 fields=name,price,kind | jq -c '.data.items[]'
-ue /search/items query='big mac' "store_query=mcdonald's" 'address=14100 Lisieux' sort=price_asc | jq -c '.data.items[] | {name, price, kind, magasin: .store.name, eta: .store.eta_min}'
-ue /search/items query=lait vertical=grocery 'address=14100 Lisieux' sort=unit_price_asc unit=l | jq -c '.data.items[] | select(.unit_price_suspect | not) | {name, price, unit_price, magasin: .store.name}'
+~/ue /store/items store=$STORE limit=100 fields=name,price,kind | jq -c '.data.items[]'
+~/ue /search/items query='big mac' "store_query=mcdonald's" 'address=14100 Lisieux' sort=price_asc | jq -c '.data.items[] | {name, price, kind, magasin: .store.name, eta: .store.eta_min}'
+~/ue /search/items query=lait vertical=grocery 'address=14100 Lisieux' sort=unit_price_asc unit=l | jq -c '.data.items[] | select(.unit_price_suspect | not) | {name, price, unit_price, magasin: .store.name}'
 ```
 
 ## Réponse à l'utilisateur
