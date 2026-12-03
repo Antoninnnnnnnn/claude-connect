@@ -14,7 +14,7 @@ Chaque connecteur tourne en service independant. Une cle API commune protege tou
 | La Centrale | 8094 | [`lacentrale/`](lacentrale/) | [`LLM_CENTRALE_USAGE.md`](LLM_CENTRALE_USAGE.md) |
 | YouTube | 8095 | [`youtube/`](youtube/) | [`LLM_YOUTUBE_USAGE.md`](LLM_YOUTUBE_USAGE.md) |
 | GitHub | 8096 | [`github/`](github/) | [`LLM_GITHUB_USAGE.md`](LLM_GITHUB_USAGE.md) |
-| Uber Eats | 8097 | [`ubereats/`](ubereats/) | [`LLM_UBEREATS_USAGE.md`](LLM_UBEREATS_USAGE.md) + [`REFERENCE`](LLM_UBEREATS_REFERENCE.md) |
+| Uber Eats | 8097 | [`ubereats/`](ubereats/) | [`LLM_UBEREATS_USAGE.md`](LLM_UBEREATS_USAGE.md) |
 
 ÉcoleDirecte exige Python 3.14 : voir son [guide d'installation et de diagnostic](ecoledirecte/README.md), notamment la validation d'une nouvelle IP par e-mail et la différence entre `/health` et `/ready`.
 

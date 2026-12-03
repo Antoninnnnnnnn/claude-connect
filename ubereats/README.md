@@ -4,7 +4,7 @@ Connecteur en lecture seule pour chercher sur Uber Eats (France par défaut) : m
 d'une adresse, cartes, rayons de supermarché, articles avec prix, options et suppléments,
 comparaison d'un plat entre plusieurs magasins. Aucune commande, aucun compte.
 
-Pour l'assistant : [stratégie, pièges et limites](../LLM_UBEREATS_USAGE.md) puis [référence des paramètres](../LLM_UBEREATS_REFERENCE.md). Chaque fichier a une copie `*.local.md` (ignorée par git) avec l'URL et la clé réelles ; la notice du connecteur MCP est dans `ubereats/CONNECTOR.local.md`.
+Pour l'assistant : [skill complet](../LLM_UBEREATS_USAGE.md) (stratégie, pièges, limites, paramètres). Il a une copie `*.local.md` (ignorée par git) avec l'URL et la clé réelles ; la notice du connecteur MCP est dans `ubereats/CONNECTOR.local.md`.
 
 ## Installation
 
