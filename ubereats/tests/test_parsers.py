@@ -146,7 +146,7 @@ def test_item_details_nest_choices_with_extra_prices():
 
 def test_search_box_parsers():
     popular = P.popular(fixture("search_home")["data"])
-    assert {"name": "Pizzas", "query": "Pizza"} in popular["categories"]
+    assert {"name": "Pizzas", "query": "Pizzas"} in popular["categories"]  # Uber's French title, not the English term
     assert "lait" in popular["frequent_searches"]["grocery"]
     rows = P.suggestions(fixture("suggestions")["data"])
     assert rows[0]["type"] == "store" and rows[0]["url"]

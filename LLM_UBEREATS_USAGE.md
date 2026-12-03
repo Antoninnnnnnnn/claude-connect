@@ -37,29 +37,31 @@ Exemple : `~/ue /search query=sushi 'address=10 rue de Rivoli, Paris' limit=5 | 
 | Besoin | Parcours |
 |---|---|
 | « McDo ouvert ? », un magasin précis | `/search?query=mcdonald's&limit=3` : `is_open`, `status` et délai en un seul appel. |
-| Un plat, une cuisine | `/search?query=…&vertical=restaurants` (évite les surgelés de supermarché). |
+| Un plat, une cuisine | `/search?query=…`. `name_match: true` repère les magasins dont le nom correspond (utile pour une enseigne : `/search?query=mcdonald's` renvoie aussi Pizza House). `type` (`restaurant` / `grocery`) dit si c'est un magasin de courses. |
 | Les magasins ouverts et bien notés | `/stores?sort=rating&min_rating=4.5&open_only=true&limit=40` |
 | Que propose ce restaurant ? | `/store`, puis `/store/items?category=<nom>`. Si tu ne connais pas le nom exact de la catégorie (« menu enfant » est « NOTRE MENU HAPPY MEAL™ » à Lisieux), utilise `query` plutôt que `category`. |
 | Combien coûte un plat, avec ses options ? | `/store/items?query=…` puis `/store/item` : prix de l'article + `extra_price` des choix. |
-| Du lait, des courses, sans magasin précis | `/search/items?query=lait&vertical=grocery&sort=unit_price_asc&unit=l&stores=10` : un seul appel. Passe par `/search?query=carrefour&vertical=grocery` puis `/store/items?query=…` seulement si l'utilisateur a nommé l'enseigne. |
-| Le moins cher près de moi (plat d'une enseigne) | `/search/items?query=big mac&store_query=mcdonald's&vertical=restaurants&sort=price_asc&stores=10`. Un produit propre à une enseigne **exige** `store_query` (ou `store_ids`). |
-| Un plat à comparer (frites, pizza, burger) | `/search/items?query=…&vertical=restaurants&sort=price_asc&stores=10`. **Toujours `vertical=restaurants` pour un plat prêt à manger** : sans lui, les produits de supermarché (frites surgelées à 1,95 €) passent devant. |
+| Du lait, des courses, sans magasin précis | `/search/items?query=lait&vertical=grocery&sort=unit_price_asc&unit=l&per_store=5`. Chaque supermarché est cherché dans **tout son catalogue** ; `coverage` vaut `catalog` (sinon `partial` : le moins cher peut manquer). Passe par `/search?query=carrefour&vertical=grocery` puis `/store/items?query=…` seulement si l'utilisateur a nommé l'enseigne. |
+| Le moins cher près de moi (plat d'une enseigne) | `/search/items?query=big mac&store_query=mcdonald's&sort=price_asc`. Un produit propre à une enseigne **exige** `store_query` (ou `store_ids`). |
+| Un plat à comparer (frites, pizza, burger) | `/search/items?query=…&exclude_grocery=true&sort=price_asc`. `exclude_grocery` écarte les magasins de courses **sans changer la liste de magasins d'Uber** (contrairement à `vertical=restaurants`, qui en perd) : sans lui, des frites surgelées de supermarché passent devant. |
 | Comparer largement (plus de 10 magasins) | `/search?limit=40`, puis `/search/items` avec `store_ids` par lots de 20, en parallèle. |
 | Un surnom d'enseigne (« mcdo », « BK ») | `/suggestions?query=mcdo` : ne garde que `type: "store"` (le reste est du bruit de recherches). |
-| Idées de cuisine | `/categories` |
-| « Ouvert à 23h ? » | `/store?open_at=23:00` (ou `samedi 23:00`) : calculé depuis les horaires, à l'heure de Paris. |
+| Idées de cuisine | `/categories` : chaque `query` (« indien », « mexicain »…) est en français et se passe telle quelle à `/search`. |
+| « Ouvert à 23h ? » | `/store?open_at=23h` (ou `23h30`, `23:00`, `samedi 23h`) : calculé depuis les horaires, à l'heure de Paris. |
 
 ## Pièges
 
 - **`match`** : `exact` = c'est le produit cherché ; `name` = le nom contient les mots mais c'est autre chose (« riz au lait » pour « lait », « sauce pour les frites ») ; `partial` = mots répartis entre nom et catégorie. **Présente d'abord les `exact`**, ne cite un `name` ou `partial` qu'après avoir lu son nom et sa `category`. Les tris par prix s'appliquent dans chaque niveau : les sauces à 0,30 € ne passent jamais devant de vraies frites.
-- **0 résultat = introuvable dans ces magasins**, pas « n'existe pas » : suis `hint`, ne comble jamais avec un article voisin (un « Buffalo Burger » n'est pas un Big Mac).
+- **`hint`** (réponse vide, champ `fields` inconnu, adresse sans résultat) dit quoi faire : suis-le.
+- **0 résultat = introuvable dans ces magasins**, pas « n'existe pas » : ne comble jamais avec un article voisin (un « Buffalo Burger » n'est pas un Big Mac).
 - **Même nom, prix différents** : « BIG MAC™ » à 7,95 € (à l'unité) et 12,10 € (`kind: "menu"`, avec choix obligatoires). Compare à `kind` égal, et à taille égale (tacos M, L ou XL ; petite ou grande frite). Le même article peut apparaître dans plusieurs catégories.
-- **Sauces et accompagnements** remontent en tête d'un tri par prix brut : lis `match` et `category`.
+- **Sauces et accompagnements** : les tris par prix s'appliquent dans chaque niveau `match`, mais lis quand même `match` et `category`.
+- **`category` / `subcategory` (courses)** : nom de la section d'Uber où le produit est listé (« Confiseries », « Yaourts et Desserts », parfois une collection comme « Petits Prix » ou « Act For Food »), pas toujours un rayon classique : fie-toi au nom du produit et à `match` d'abord. Donnés pour les articles renvoyés (les 12 premiers dans `/search/items`), absents sinon.
 - **`unit_price_suspect: true`** : prix au kg/litre très inférieur à celui des autres (un « 6 x 1L » étiqueté comme un litre) : probable erreur d'étiquetage. Ne le recommande pas ; signale-le.
 - **Courses : compare avec `unit_price`, jamais avec `price`**, et dans la même unité (`unit=l`, `kg` ou `piece` pour les œufs) : un lait à 1,14 € pour 500 ml revient à 2,28 €/L, et un fromage au kilo ne se compare pas à un lait au litre.
 - `eta_min`/`eta_max` et `is_open` sont absents pour un magasin fermé ; `too_far: true` = ne livre pas cette adresse.
 - **`open_only` est un filtre appliqué par le serveur** : une page peut contenir moins de résultats que `limit` ; suis `next_offset`.
-- `/search/items` interroge au plus 10 magasins (20 avec `store_ids`) ; un magasin sans correspondance n'apparaît pas.
+- `/search/items` interroge au plus 10 magasins (20 avec `store_ids`) ; un magasin sans correspondance n'apparaît pas. Coût d'une comparaison de courses : ~10 à 25 requêtes vers Uber, 150 à 500 Ko, 4 à 9 s : ne la relance pas pour rien (résultats gardés 3 min).
 
 ## Limites techniques (ne les promets pas à l'utilisateur)
 
@@ -77,13 +79,13 @@ Tous en `GET`, réponses `{"ok":true,"data":…}` ou `{"ok":false,"error":"…",
 
 | Endpoint | Paramètres | Renvoie |
 |---|---|---|
-| `/search` | `query`, `address`, `vertical` (`all`/`restaurants`/`grocery`/`alcohol`), `sort` (`recommended`/`rating`/`eta`), `min_rating` (3-5), `price_level` (1-4 ou €), `offers`, `top_rated`, `mode` (`delivery`/`pickup`), `open_only`, `limit` (≤80, 20), `offset`, `include_fees`, `max_delivery_fee` (0/2/3) | `stores[]` : `id`, `name`, `url`, `rating`, `review_count`, `eta_min/max`, `is_open`, `status`, `too_far`, `distance_km`, `offers`, `tags`, `items` (produits trouvés, avec `match`) ; `location`, `next_offset`, `fetched_at` |
+| `/search` | `query`, `address`, `vertical` (`all`/`restaurants`/`grocery`/`alcohol`), `sort` (`recommended`/`rating`/`eta`), `min_rating` (3-5), `price_level` (1-4 ou €), `offers`, `top_rated`, `mode` (`delivery`/`pickup`), `open_only`, `limit` (≤80, 20), `offset`, `include_fees`, `max_delivery_fee` (0/2/3) | `stores[]` : `id`, `name`, `url`, `type`, `name_match`, `rating`, `review_count`, `eta_min/max`, `is_open`, `status`, `too_far`, `distance_km`, `offers`, `tags`, `items` (produits trouvés, avec `match`) ; `location`, `next_offset`, `fetched_at` |
 | `/stores` | comme `/search` sans `query`/`vertical` ; `limit` 30 | mêmes `stores[]` ; `note` si zone non couverte |
-| `/store` | `store` (lien, id de 22 caractères ou uuid), `address` (ajoute `distance_km`), `open_at` (`23:00` ou `samedi 23:00`, heure de Paris), `include_hours`, `fresh` | `name`, `type` (`restaurant`/`grocery`), `rating`, `is_open`, `status`, `address`, `phone`, `hours`, `timezone`, `open_at_check`, `item_count`, `fetched_at` ; restaurant : `categories[]` (`id`, `name`, `item_count`) ; supermarché : `aisles[]`, `storefront[]` |
-| `/store/items` | `store`, `category` (id ou nom, tolère accents/pluriel/mots partiels), `subcategory` (supermarché), `query`, `address`, `price_min/max`, `sort` (`menu`/`price_asc`/`price_desc`/`unit_price_asc`), `unit` (`kg`/`l`/`piece`), `available_only`, `fields`, `limit` (≤200, 30), `offset`, `include_description` (défaut non), `include_related` | `items[]` : `id`, `name`, `price`, `kind`, `unit_price`+`unit`, `unit_price_suspect`, `match`, `category`, `labels`, `promotion`, `has_options`, `sold_out` ; `total`, `next_offset`, `hint` |
+| `/store` | `store` (lien, id de 22 caractères ou uuid), `address` (ajoute `distance_km`), `open_at` (`23h`, `23h30`, `23:00` ou `samedi 23h`, heure de Paris), `include_hours`, `fresh` | `name`, `type` (`restaurant`/`grocery`), `rating`, `is_open`, `status`, `address`, `phone`, `hours`, `timezone`, `open_at_check`, `item_count`, `fetched_at` ; restaurant : `categories[]` (`id`, `name`, `item_count`) ; supermarché : `aisles[]` (rayons), `storefront[]` (étagères de la page d'accueil, chacune avec un `id` `shelf:…` utilisable en `category`) |
+| `/store/items` | `store`, `category` (id ou nom, tolère accents/pluriel/mots partiels ; pour un supermarché : un rayon ou une étagère de `storefront`), `subcategory` (supermarché), `query`, `address`, `price_min/max`, `sort` (`menu`/`price_asc`/`price_desc`/`unit_price_asc`), `unit` (`kg`/`l`/`piece`), `available_only`, `fields`, `limit` (≤200, 30), `offset`, `include_description` (défaut non), `include_related` | `items[]` : `id`, `name`, `price`, `kind`, `unit_price`+`unit`, `unit_price_suspect`, `match`, `category`, `labels`, `promotion`, `has_options`, `sold_out` ; `total`, `next_offset`, `hint` |
 | `/store/item` | `item` (id ou lien), `store` | l'article + `options[]` : groupes (`name`, `required`, `min`, `max`) de `choices[]` (`name`, `extra_price`, `options` imbriquées : menu → accompagnement → boisson) |
-| `/search/items` | `query`, `address`, `vertical`, `store_query` (nom d'enseigne), `store_ids` (≤20, séparés par virgules), `stores` (≤10, 10), `per_store` (3), `sort` (`relevance`/`price_asc`/`price_desc`/`unit_price_asc`), `unit`, `price_min/max`, `open_only` (vrai ici), `fields`, `include_related` | `items[]` comme `/store/items` + `store` (`id`, `name`, `url`, `rating`, `eta_min/max`, `distance_km`) ; `stores_searched`, `stores_with_match`, `hint` |
-| `/categories` | `address` | `categories[]` (`name`, `query` à passer à `/search`), `frequent_searches` |
+| `/search/items` | `query`, `address`, `vertical`, `store_query` (nom d'enseigne), `store_ids` (≤20, séparés par virgules), `exclude_grocery`, `stores` (≤10, 10), `per_store` (3), `sort` (`relevance`/`price_asc`/`price_desc`/`unit_price_asc`), `unit`, `price_min/max`, `open_only` (vrai ici), `fields`, `include_related` | `items[]` comme `/store/items` + `store` (`id`, `name`, `url`, `rating`, `eta_min/max`, `distance_km`) ; `stores_searched`, `stores_with_match`, `coverage`, `hint` |
+| `/categories` | `address` | `categories[]` (`name`, `query` française à passer à `/search`), `frequent_searches` |
 | `/suggestions` | `query` (début de mot), `address` | `suggestions[]` : `type` `store` (`store_id`, `url`) ou `query` |
 | `/address` | `query`, `limit` | `addresses[]` (`name`, `address`, `place_id`) ; passe `address=place:<place_id>` ensuite |
 

@@ -94,8 +94,24 @@ def fold(value: str | None) -> str:
     """Lower-case, accent-free form used for every local text match."""
     # ™ ® © would decompose into "tm"/"r": "BIG MAC™" must match "big mac".
     value = re.sub(r"[\u2122\u00ae\u00a9]", "", (value or "")).casefold()
+    value = value.replace("\u0153", "oe").replace("\u00e6", "ae")  # œ == oe, æ == ae
     value = unicodedata.normalize("NFKD", value)
     return "".join(c for c in value if not unicodedata.combining(c))
+
+
+_LIGATURE_RE = re.compile(r"oe(?=(?:uf|ufs|ur|urs|ud|uds|ux|il|uvre|uvres)\b)", re.I)
+
+
+def upstream_text(text: str | None) -> str:
+    """"oeufs" -> "œufs": Uber matches the ligature spelling far better (more than twice the products)."""
+    return _LIGATURE_RE.sub(lambda m: "\u0152" if m.group(0)[0].isupper() else "\u0153", text or "")
+
+
+def name_matches(query: str | None, name: str | None) -> bool:
+    """Does a store's name contain the searched words ("McDonald's" in "McDonald's® (Lisieux)")?"""
+    wanted = [t for t in terms(query) if len(t) > 1]
+    tokens = set(terms(name))
+    return bool(wanted) and all(_term_in(t, tokens) for t in wanted)
 
 
 def terms(value: str | None) -> list[str]:
@@ -121,6 +137,10 @@ def _product_part(name: str | None) -> str:
     return (name or "").rsplit(" - ", 1)[-1]
 
 
+_PACKAGING = {"boite", "pack", "lot", "barquette", "bouteille", "sachet", "paquet", "plateau", "brique", "bocal", "filet",
+              "carton", "douzaine", "de", "d", "du", "des", "la", "le", "les", "l", "un", "une"}
+
+
 def match_level(query: str | None, name: str | None, category: str | None = None) -> str:
     """exact: the product itself ("Lait demi-écrémé", "Grande frite": the name starts with the query or the query
     is at least half of it); name: every word is in the name but it is another product ("Riz au lait",
@@ -132,6 +152,8 @@ def match_level(query: str | None, name: str | None, category: str | None = None
     name_tokens = set(terms(name))
     if all(_term_in(t, name_tokens) for t in wanted):
         product = terms(_product_part(name)) or terms(name)
+        while len(product) > 1 and product[0] in _PACKAGING:  # "Boîte d'œufs (30)" is eggs, "Pack de 6 yaourts" is yoghurt
+            product = product[1:]
         starts = _term_in(wanted[0], {product[0]})
         covered = sum(1 for t in product if any(_term_in(q, {t}) for q in wanted)) / max(len(product), 1)
         return "exact" if starts or covered >= 0.5 else "name"
@@ -319,6 +341,23 @@ def suggestions(rows: list, locale: str = "fr") -> list[dict[str, Any]]:
     return out
 
 
+_MASCULINE = [(re.compile(r"(ien)ne$"), r"\1"), (re.compile(r"(\u00e9)enne$"), r"\1en"), (re.compile(r"ai(n)e$"), r"ai\1"),
+              (re.compile(r"(ai|oi)se$"), r"\1s"), (re.compile(r"cque$"), "c")]
+
+
+def cuisine_query(title: str) -> str:
+    """Uber's French title as a query, adjectives in the masculine: "Indienne" -> "indien" (Uber ranks the Indian
+    restaurant first for it, third for the English term "Indian")."""
+    word = (text(title) or "").strip()
+    if " " in word:
+        return word
+    lowered = word.lower()
+    for pattern, replacement in _MASCULINE:
+        if pattern.search(lowered):
+            return pattern.sub(replacement, lowered)
+    return word
+
+
 def popular(data: dict) -> dict[str, Any]:
     categories, seen, searches = [], set(), {}
     names = {"ALL": "all", "RESTAURANTS": "restaurants", "SHOP": "grocery", "ALCOHOL": "alcohol"}
@@ -330,7 +369,7 @@ def popular(data: dict) -> dict[str, Any]:
                 continue
             if row.get("type") == "topCategory" and title not in seen:
                 seen.add(title)
-                categories.append({"name": title, "query": text(row.get("titleTerm")) or title})
+                categories.append({"name": title, "query": cuisine_query(title)})
             elif row.get("type") == "searchHistoryV2":
                 bucket = searches.setdefault(names.get(vertical, str(vertical).lower()), [])
                 if title not in bucket:
@@ -414,6 +453,7 @@ def catalog_item(row: dict, category: str | None = None) -> dict[str, Any]:
         "sold_out": True if sold_out else None,
         "calories": parse_count(calories.group(1)) if calories else None,
         "image": text(row.get("imageUrl")),
+        "_product": text(as_dict(row.get("productInfo")).get("productUuid")),
         "_section": text(row.get("sectionUuid")),
         "_subsection": text(row.get("subsectionUuid")),
     }
@@ -476,6 +516,13 @@ def merge_spans(spans: list[tuple[int, int]]) -> list[str]:
     return [f"{clock(start)}-{clock(end)}" for start, end in merged]
 
 
+def breadcrumb_title(data: dict) -> str | None:
+    """Name of the aisle a catalogue page belongs to: the first breadcrumb ("Confiseries"); the next ones are its
+    sub-aisles."""
+    crumbs = as_list(as_dict(as_dict(data).get("breadcrumbs")).get("breadcrumbItems"))
+    return rich_text(as_dict(crumbs[0]).get("title")) if crumbs else None
+
+
 def _hours(rows: list) -> list[dict[str, Any]]:
     out = []
     for row in as_list(rows):
@@ -535,6 +582,29 @@ def store_bundle(store: dict, locale: str = "fr") -> dict[str, Any]:
             category["_items"].append(item["id"])
             category["item_count"] += 1
 
+    # Storefront shelves of a supermarket carry no id and many are one-item "Sélection": merge those, and give every shelf a
+    # name-based id so that category=<id or name> reaches its items.
+    merged, selection = [], None
+    for entry in categories:
+        if entry["id"] is None and entry["name"] == "Sélection":
+            if selection is None:
+                selection = entry
+                merged.append(entry)
+            else:
+                selection["_items"] += entry["_items"]
+            continue
+        merged.append(entry)
+    used: set[str] = set()
+    for entry in merged:
+        if entry["id"] is None:
+            slug = re.sub(r"[^a-z0-9]+", "-", fold(entry["name"])).strip("-") or "shelf"
+            candidate, n = f"shelf:{slug}", 2
+            while candidate in used:
+                candidate, n = f"shelf:{slug}-{n}", n + 1
+            used.add(candidate)
+            entry["id"] = candidate
+        entry["item_count"] = len(entry["_items"])
+    categories = merged
     promotion = as_dict(store.get("promotion"))
     details = {
         "id": store_id,
