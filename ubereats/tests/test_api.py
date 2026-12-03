@@ -903,3 +903,62 @@ def test_no_aisle_lookup_when_fields_do_not_ask_for_it(make_api):
     client, api = make_api(default_handler({"getInStoreSearchV1": search}))
     api.get("/search/items", params={"query": "frite", "address": ADDRESS, "store_ids": GROCERY_ID, "fields": "name,price"})
     assert "getCatalogPresentationV2" not in client.rpcs()
+
+
+def test_a_line_handed_out_twice_by_the_pool_never_poisons_the_picker(make_api):
+    """Regression (2026-12-03 19:21 Paris): acquire() returned a line that was already active; after a refusal dropped it,
+    a stale copy stayed listed without counters and every request failed with a KeyError until restart."""
+    import asyncio
+    lines = "http://u:p_session-AAAAAA@h:1,http://u:p_session-BBBBBB@h:1"
+    client, _ = make_api(proxy=lines, proxy_always=True)
+    first = client._pool.lines[0]
+    client._pool.acquire = lambda: (first, 0.0)  # the pool keeps answering with the same line
+
+    async def scenario():
+        picked = [await client._pick() for _ in range(6)]  # concurrent users: inflight grows, a 2nd "new" line is requested
+        client._drop_session(first)  # a refusal retires it
+        again = [await client._pick() for _ in range(3)]
+        return picked + again
+
+    loop = asyncio.new_event_loop()
+    try:
+        result = loop.run_until_complete(scenario())
+    finally:
+        loop.close()
+    assert len(result) == 9 and client._active.count(first) <= 1
+
+
+def test_the_service_keeps_answering_after_many_refusals(make_api):
+    seen = []
+
+    def handler(call):
+        seen.append(call["line"])
+        if len(seen) <= 40:
+            return FakeResponse(403, b'{"status":"failure","metadata":{"botdefense":{"state":"challenge"}}}')
+        return default_handler()(call)
+
+    lines = ",".join(f"http://u:p_session-{c * 6}@h:1" for c in "ABCDEFGH")
+    _, api = make_api(handler, proxy=lines, proxy_always=True)
+    codes = [api.get("/address", params={"query": f"rue {n}"}).status_code for n in range(20)]
+    assert set(codes) <= {200, 503}  # blocked answers are JSON 503, never a 500 internal error
+    assert api.get("/address", params={"query": "rue finale"}).status_code in (200, 503)
+
+
+def test_a_refused_fingerprint_is_avoided_and_sessions_rotate_over_the_others(make_api):
+    client, _ = make_api(impersonate="firefox133,safari17_0")
+    seen = {client._profile_for_new_session() for _ in range(6)}
+    assert seen == {"firefox133", "safari17_0"}
+    for _ in range(3):
+        client._note_profile_refusal("firefox133")
+    assert {client._profile_for_new_session() for _ in range(6)} == {"safari17_0"}
+    assert client.health_status()["fingerprints"] == {"firefox133": "avoided", "safari17_0": "ok"}
+    for _ in range(3):  # if every fingerprint is refused, sessions still open (no deadlock) with all of them
+        client._note_profile_refusal("safari17_0")
+    assert {client._profile_for_new_session() for _ in range(6)} == {"firefox133", "safari17_0"}
+
+
+def test_single_fingerprint_config_is_never_marked_avoided(make_api):
+    client, _ = make_api(impersonate="firefox133")
+    for _ in range(5):
+        client._note_profile_refusal("firefox133")
+    assert client._profile_for_new_session() == "firefox133"

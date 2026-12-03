@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     locale: str = Field(default="fr", validation_alias="UBEREATS_LOCALE")
     # Country name as Uber writes it at the end of an address line: other countries' homonyms are discarded.
     country_name: str = Field(default="France", validation_alias="UBEREATS_COUNTRY")
+    # Browser fingerprints (curl_cffi names) rotated over sessions; one refused three times in 2 min is avoided for 10 min.
+    # Measured 2026-12-03 (>= 5 passes out of 6 on search + store): the plain "chrome" alias and recent chrome versions got a
+    # reCAPTCHA on every call, from fresh IPs and the server IP alike.
+    impersonate: str = Field(default="firefox133,safari17_0,safari184_ios,chrome104,chrome100,chrome99_android",
+                             validation_alias="UBEREATS_IMPERSONATE")
     accept_language: str = Field(default="fr-FR,fr;q=0.9", validation_alias="UBEREATS_ACCEPT_LANGUAGE")
 
     # --- network -----------------------------------------------------------------------------
