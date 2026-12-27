@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     vinted_cache_ttl: float = Field(default=120.0, ge=0, le=600, validation_alias="VINTED_CACHE_TTL")
     vinted_item_cache_ttl: float = Field(default=900.0, ge=0, le=86400, validation_alias="VINTED_ITEM_CACHE_TTL")
     vinted_reference_cache_ttl: float = Field(default=3600.0, ge=0, le=86400, validation_alias="VINTED_REFERENCE_CACHE_TTL")
+    vinted_search_cache_max_entries: int = Field(default=512, ge=16, le=10000, validation_alias="VINTED_SEARCH_CACHE_MAX_ENTRIES")
+    vinted_item_cache_max_entries: int = Field(default=2048, ge=16, le=20000, validation_alias="VINTED_ITEM_CACHE_MAX_ENTRIES")
+    vinted_reference_cache_max_entries: int = Field(default=128, ge=16, le=1024, validation_alias="VINTED_REFERENCE_CACHE_MAX_ENTRIES")
 
 
     def proxy_lines(self) -> list[str]:

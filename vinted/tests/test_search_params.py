@@ -146,6 +146,7 @@ def test_normalize_empty_item(client):
 def test_health_status_before_start(client):
     assert client.health_status() == {
         "status": "up", "started": False, "last_success_at": None, "last_error": None,
-        "traffic": {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "line_switches": 0},
+        "traffic": {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "line_switches": 0, "early_stops": 0, "cache_hits": 0},
+        "cache": {"search": 0, "item": 0, "reference": 0},
         "proxy_pool": {"lines": 0, "resting": 0, "used": 0, "rests": 0, "saturated": 0},
     }

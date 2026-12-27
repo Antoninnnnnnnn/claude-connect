@@ -86,10 +86,20 @@ class VintedClient:
         # id -> "/items/<id>-<slug>" seen in search results: asking the slug path directly skips a 307 hop.
         self._item_paths: OrderedDict[tuple, str] = OrderedDict()
         self._fresh_variant = 0
-        self._traffic = {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "line_switches": 0}
+        self._traffic = {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "line_switches": 0, "early_stops": 0, "cache_hits": 0}
         self._lock = asyncio.Lock()
         self._last_request = 0.0
-        self._cache: OrderedDict[tuple, tuple[float, Any]] = OrderedDict()
+        # Separate LRU caches so bursts of searches never evict 15-min item details or 1-hour brand/catalog trees.
+        self._caches: dict[str, OrderedDict[tuple, tuple[float, Any]]] = {
+            "search": OrderedDict(),
+            "item": OrderedDict(),
+            "reference": OrderedDict(),
+        }
+        self._cache_limits: dict[str, int] = {
+            "search": settings.vinted_search_cache_max_entries,
+            "item": settings.vinted_item_cache_max_entries,
+            "reference": settings.vinted_reference_cache_max_entries,
+        }
         self._pending: dict[tuple, asyncio.Task] = {}
         self._cooldown: dict[str, float] = {}
         self._last_success_at: str | None = None
@@ -102,6 +112,7 @@ class VintedClient:
             "last_success_at": self._last_success_at,
             "last_error": self._last_error,
             "traffic": dict(self._traffic),
+            "cache": {name: len(bucket) for name, bucket in self._caches.items()},
             "proxy_pool": self._pool.stats(),
         }
 
@@ -174,7 +185,8 @@ class VintedClient:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        self._cache.clear()
+        for bucket in self._caches.values():
+            bucket.clear()
         if self._client:
             await self._client.aclose()
             self._client = None
@@ -198,7 +210,9 @@ class VintedClient:
                 await asyncio.sleep(wait_for)
             self._last_request = time.monotonic()
 
-    async def _request_page(self, base_url: str, path: str, params: tuple = ()) -> tuple[bytes, str]:
+    async def _request_page(
+        self, base_url: str, path: str, params: tuple = (), *, stop_on_catalog_footer: bool = False
+    ) -> tuple[bytes, str]:
         if self._client is None:
             raise VintedError("Client Vinted indisponible.", code="unavailable", status=503)
         url = httpx.URL(f"{base_url}{path}", params=params) if params else httpx.URL(f"{base_url}{path}")
@@ -264,12 +278,34 @@ class VintedClient:
                                 if status != 200 or "text/html" not in response.headers.get("content-type", "").lower():
                                     raise VintedError("La réponse publique Vinted ne contient pas le HTML attendu.")
                                 body = bytearray()
+                                content_pos = -1
+                                early_stopped = False
                                 async for chunk in response.aiter_bytes():
+                                    prev_len = len(body)
                                     body.extend(chunk)
                                     if len(body) > 8_000_000:
                                         raise VintedError("Page Vinted trop volumineuse.")
+                                    if stop_on_catalog_footer:
+                                        # On /catalog, filters, all 96 item cards and pagination sit in the
+                                        # first ~19% before <footer>; the remaining ~81% is React hydration JS.
+                                        # Safety guard: only cut on a <footer> that appears AFTER catalog content.
+                                        window_start = max(0, prev_len - 32)
+                                        window = body[window_start:]
+                                        if content_pos == -1:
+                                            for marker in (b"product-item-id-", b"search-empty-state"):
+                                                pos = window.find(marker)
+                                                if pos != -1:
+                                                    content_pos = window_start + pos
+                                                    break
+                                        if content_pos != -1:
+                                            footer_pos = window.find(b"<footer", max(0, content_pos - window_start))
+                                            if footer_pos != -1:
+                                                early_stopped = True
+                                                break
                                 self._traffic["requests"] += 1
                                 self._traffic["wire_bytes"] += response.num_bytes_downloaded
+                                if early_stopped:
+                                    self._traffic["early_stops"] += 1
                                 if not response.headers.get("content-encoding"):
                                     self._traffic["uncompressed"] += 1
                                     logger.warning("vinted: uncompressed response for %s (%d bytes)", url.path, response.num_bytes_downloaded)
@@ -339,12 +375,19 @@ class VintedClient:
             return "session"
         return "other"
 
+    @staticmethod
+    def _cache_bucket(key: tuple) -> str:
+        return {"search": "search", "item": "item"}.get(key[0], "reference")
+
     async def _cached(self, key: tuple, loader, *, ttl: float | None = None, force: bool = False):
+        bucket_name = self._cache_bucket(key)
+        bucket = self._caches[bucket_name]
         now = time.monotonic()
-        cached = self._cache.get(key)
+        cached = bucket.get(key)
         if cached and cached[0] > now and not force:
-            self._cache.move_to_end(key)
-            log_traffic("vinted", {"search": "search", "item": "item"}.get(key[0], "reference"), "cache", 0)
+            bucket.move_to_end(key)
+            self._traffic["cache_hits"] += 1
+            log_traffic("vinted", bucket_name, "cache", 0)
             return cached[1]
         if key not in self._pending:
             if len(self._pending) >= self.settings.vinted_max_pending:
@@ -366,10 +409,11 @@ class VintedClient:
                     self._last_error = None
                     cache_ttl = self.settings.vinted_cache_ttl if ttl is None else ttl
                     if cache_ttl and self.settings.vinted_cache_ttl:
-                        self._cache[key] = (time.monotonic() + cache_ttl, result)
-                        self._cache.move_to_end(key)
-                        if len(self._cache) > 96:
-                            self._cache.popitem(last=False)
+                        bucket[key] = (time.monotonic() + cache_ttl, result)
+                        bucket.move_to_end(key)
+                        limit = self._cache_limits[bucket_name]
+                        while len(bucket) > limit:
+                            bucket.popitem(last=False)
                     return result
                 finally:
                     self._pending.pop(key, None)
@@ -583,7 +627,7 @@ class VintedClient:
             upstream.extend(variant)
 
         async def load():
-            html, final_url = await self._request_page(base_url, "/catalog", tuple(upstream))
+            html, final_url = await self._request_page(base_url, "/catalog", tuple(upstream), stop_on_catalog_footer=True)
             if urlsplit(final_url).path.rstrip("/") != "/catalog":
                 raise VintedError("La page renvoyée n’est pas le catalogue Vinted.")
             rows, empty, more, selected = await asyncio.to_thread(parse_catalog, html, base_url)

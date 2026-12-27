@@ -65,19 +65,25 @@ def parse_catalog(html: bytes, base_url: str) -> tuple[list[dict], bool, bool, s
             r"(?=,\s*(?:État|Condition|Zustand|Stato|Estado|Taille|Size|Größe|Taglia|Talla):"
             r"|,\s*\d[\d.,\s]*\s*(?:€|EUR)(?:,|$)|$)",
             title,
+            re.IGNORECASE,
         )
         brand = (brand_label[1].strip() or None) if brand_label else None
         subtitle = value(field("description-subtitle"))
         size, _, condition = (subtitle or "").rpartition(" · ")
         if not condition or not size:
             # Without a separator Vinted can show either a condition or a size.
-            label = re.search(r",\s*(?:État|Condition|Zustand|Stato|Estado):\s*([^,]+)", title)
+            label = re.search(r",\s*(?:État|Condition|Zustand|Stato|Estado):\s*([^,]+)", title, re.IGNORECASE)
             condition = label[1].strip() if label else None
-            label = re.search(r",\s*(?:Taille|Size|Größe|Taglia|Talla):\s*([^,]+)", title)
+            label = re.search(r",\s*(?:Taille|Size|Größe|Taglia|Talla):\s*([^,]+)", title, re.IGNORECASE)
             size = label[1].strip() if label else ""
         # The accessible title contains the full name followed by labeled details and prices.
-        title = re.sub(r"(?:,\s*\d[\d.,\s]*\s*(?:€|EUR))+$", "", title)
-        title = re.split(r",\s*(?:Marque|État|Taille|Brand|Condition|Size|Marke|Zustand|Größe|Marca|Stato|Taglia|Estado|Talla):", title, maxsplit=1)[0]
+        title = re.sub(r"(?:,\s*\d[\d.,\s]*\s*(?:€|EUR))+$", "", title, flags=re.IGNORECASE)
+        title = re.split(
+            r",\s*(?:Marque|État|Taille|Brand|Condition|Size|Marke|Zustand|Größe|Marca|Stato|Taglia|Estado|Talla):",
+            title,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
         image = field("image--img")
         fav = value(card.css_first('[data-testid="favourite-count-text"]'))
         fav = re.sub(r"\s+", "", fav or "")
