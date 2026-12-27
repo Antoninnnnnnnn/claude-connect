@@ -16,6 +16,8 @@ from curl_cffi import requests
 
 from app.config import Settings
 from app.models import PriceStats, SearchResult
+from app.proxy_pool import ProxyPool, line_label
+from app.traffic_log import log_traffic
 from app.www_session import DatadomeUnavailable, WwwFetcher
 
 
@@ -54,7 +56,7 @@ ALLOWED_URL_HOSTS = frozenset(
 )
 
 API_KEY_RE = re.compile(
-    r'(?:x-api-key["\']?\s*[:=]\s*["\']|apiKey["\']?\s*:\s*["\'])([A-Za-z0-9]{20,})'
+    r'(?:REACT_APP_SEARCH_API_KEY|x-api-key|apiKey)["\']?\s*[:=]\s*["\']([A-Za-z0-9]{20,})'
 )
 ZIP_DISTANCE_RE = re.compile(r'zipCodeDistance["\']?\s*[:=]\s*["\'](\d+km)["\']', re.I)
 CLASSIFIED_REF_RE = re.compile(r"classifieds/([A-Z]\d+)_", re.I)
@@ -458,13 +460,33 @@ class CentraleClient:
         self._throttle_lock = threading.Lock()
         self._last_request = 0.0
         self._proxy_index = 0
+        self._pool = ProxyPool(
+            settings.proxy_urls(),
+            min_gap=settings.centrale_proxy_line_gap,
+            rest=settings.centrale_proxy_rest,
+            sticky_ttl=settings.centrale_proxy_sticky_ttl,
+            max_wait=settings.centrale_proxy_max_wait,
+        )
+        self._traffic = {
+            "requests": 0,
+            "wire_bytes": 0,
+            "uncompressed": 0,
+            "line_switches": 0,
+            "cache_hits": 0,
+            "batch_listing_calls": 0,
+        }
+        self._direct_blocked_until: dict[str, float] = {}
         self._www_cookies: dict[str, str] = {}
         self._datadome_client_id: str | None = None
         self._json_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._listing_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._raw_item_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._html_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._metadata_cache: tuple[float, dict[str, Any]] | None = None
         self._distance_buckets: dict[int, str] | None = None
         self._recherche_session: requests.Session | None = None
+        # Per-proxy-line warm cookie-less sessions: [session, created_at, in_flight]
+        self._recherche_sessions: dict[str | None, list[Any]] = {}
         self._listing_js_url: str | None = None
         self._upstream_api_key_cached: str | None = None
         self._prime_cache: tuple[str, float] | None = None
@@ -650,26 +672,40 @@ class CentraleClient:
         if cached is not None:
             return cached
 
-        item_data = self._listing_json(clean_ref)
+        item_data = self._cached_raw_item(clean_ref)
+        if item_data is None:
+            item_data = self._listing_json(clean_ref)
+            if item_data is not None:
+                self._store_raw_item(clean_ref, item_data)
         source = "json"
         html_warnings: list[str] = []
 
         if item_data is None:
-            html_item, html_error = self._fetch_listing_html_enrichment(clean_ref)
+            html_item = self._cached_html_enrichment(clean_ref)
+            html_error: str | None = None
+            if html_item is None:
+                html_item, html_error = self._fetch_listing_html_enrichment(clean_ref)
+                if html_item:
+                    self._store_html_enrichment(clean_ref, html_item)
             if html_item:
                 item_data = html_item
                 source = "html"
             elif html_error:
                 html_warnings.append(html_error)
         elif include_description or include_dealer:
-            html_item, html_error = self._fetch_listing_html_enrichment(clean_ref)
+            html_item = self._cached_html_enrichment(clean_ref)
+            html_error = None
+            if html_item is None:
+                html_item, html_error = self._fetch_listing_html_enrichment(clean_ref)
+                if html_item:
+                    self._store_html_enrichment(clean_ref, html_item)
             if html_item:
                 item_data = self._merge_listing_items(item_data, html_item)
                 source = "json+html"
             elif html_error:
                 html_warnings.append(html_error)
                 if include_description and not item_data.get("description"):
-                    item_data["description"] = DATADOME_DESCRIPTION_UNAVAILABLE
+                    item_data = {**item_data, "description": DATADOME_DESCRIPTION_UNAVAILABLE}
 
         if not item_data:
             raise CentraleNotFoundError(f"Listing not found: {clean_ref}")
@@ -709,6 +745,25 @@ class CentraleClient:
             clean_refs.append(clean)
         if not clean_refs:
             return {"items": [], "errors": {}}
+
+        # Pre-fetch every uncached reference in a single batched /v5/search?references=r1,r2,...
+        # call (up to 16 per batch) instead of N separate upstream requests.
+        cache_flag_kwargs = {
+            "include_image": bool(kwargs.get("include_image", True)),
+            "include_dealer": bool(kwargs.get("include_dealer", False)),
+            "include_vehicle": bool(kwargs.get("include_vehicle", True)),
+            "include_description": bool(kwargs.get("include_description", False)),
+            "raw": bool(kwargs.get("raw", False)),
+            "debug": bool(kwargs.get("debug", False)),
+        }
+        missing = [
+            ref
+            for ref in clean_refs
+            if self._cached_listing(self._listing_cache_key(ref, **cache_flag_kwargs), count_hit=False) is None
+            and self._cached_raw_item(ref, count_hit=False) is None
+        ]
+        if len(missing) >= 2:
+            self._prefetch_listings_batch(missing)
 
         # centrale_listing_max_workers is a hard ceiling, not a default: a caller
         # asking for 8 must not exceed the configured budget.
@@ -794,7 +849,9 @@ class CentraleClient:
             query["aggregations"] = ",".join(AGGREGATION_FACETS)
             response = self._recherche_get(
                 f"{RECHERCHE_HOST}/v5/aggregations?{urlencode(query)}",
-                prime_query=query,
+                prime_query=None,
+                direct_first=True,
+                kind="aggregations",
             )
             body = self._json_body(response)
             if isinstance(body, dict):
@@ -809,7 +866,7 @@ class CentraleClient:
         return {**static, **payload}
 
     def health_status(self) -> dict[str, Any]:
-        proxy_count = len(self.settings.proxy_urls())
+        proxy_count = len(self._pool)
         upstream_configured = bool(
             self._upstream_api_key_cached or self.settings.centrale_upstream_api_key
         )
@@ -823,7 +880,24 @@ class CentraleClient:
             "max_fetchable_limit": self.max_fetchable_limit(),
             "listing_js_url": self._listing_js_url or LISTING_JS_FALLBACK,
             "www_browser": self._www_fetcher.status(),
+            "traffic": self.traffic(),
+            "proxy_pool": self._pool.stats(),
+            "cache": self.cache_stats(),
         }
+
+    def traffic(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._traffic)
+
+    def cache_stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "search": len(self._json_cache),
+                "listing": len(self._listing_cache),
+                "raw_items": len(self._raw_item_cache),
+                "html_enrichment": len(self._html_cache),
+                "recherche_sessions": len(self._recherche_sessions),
+            }
 
     def warmup(self) -> dict[str, Any]:
         response = self._session_request(
@@ -847,14 +921,30 @@ class CentraleClient:
         api_distance = None
         if distance_km is not None:
             api_distance = buckets.get(int(distance_km), f"{distance_km}km")
-        response = self._session_request(
-            "GET",
-            f"{GEOLOC_HOST}/v2/zipcodes/{zip_code}",
-            json_accept=True,
-            api=True,
-            use_proxy=True,
-            geoloc=True,
-        )
+        use_proxy = time.monotonic() < self._direct_blocked_until.get("geoloc", 0.0)
+        try:
+            response = self._session_request(
+                "GET",
+                f"{GEOLOC_HOST}/v2/zipcodes/{zip_code}",
+                json_accept=True,
+                api=True,
+                use_proxy=use_proxy,
+                geoloc=True,
+                kind="geoloc",
+            )
+        except CentraleError:
+            if use_proxy or not self._pool:
+                raise
+            self._direct_blocked_until["geoloc"] = time.monotonic() + 600.0
+            response = self._session_request(
+                "GET",
+                f"{GEOLOC_HOST}/v2/zipcodes/{zip_code}",
+                json_accept=True,
+                api=True,
+                use_proxy=True,
+                geoloc=True,
+                kind="geoloc",
+            )
         body = self._json_body(response)
         return {
             "zip": zip_code,
@@ -873,9 +963,16 @@ class CentraleClient:
         with self._lock:
             session = self._recherche_session
             self._recherche_session = None
+            sessions = list(self._recherche_sessions.values())
+            self._recherche_sessions.clear()
         if session is not None:
             try:
                 session.close()
+            except Exception:
+                pass
+        for entry in sessions:
+            try:
+                entry[0].close()
             except Exception:
                 pass
 
@@ -884,7 +981,9 @@ class CentraleClient:
         query["aggregations"] = "REGION,CUSTOMER_FAMILY_CODE"
         response = self._recherche_get(
             f"{RECHERCHE_HOST}/v5/aggregations?{urlencode(query)}",
-            prime_query=query,
+            prime_query=None,
+            direct_first=True,
+            kind="aggregations",
         )
         return {"status": response.status_code, "body": self._json_body(response)}
 
@@ -915,6 +1014,32 @@ class CentraleClient:
     def probe_distance_buckets(self) -> dict[int, str]:
         return self._get_distance_buckets()
 
+    def _prefetch_listings_batch(self, refs: list[str]) -> None:
+        """Fetch up to 16 listing items per single /v5/search?references=... call into _raw_item_cache."""
+        chunk_size = 16
+        for start in range(0, len(refs), chunk_size):
+            chunk = refs[start : start + chunk_size]
+            query = {"references": ",".join(chunk)}
+            for attempt in range(2):
+                try:
+                    response = self._recherche_get(
+                        f"{RECHERCHE_HOST}/v5/search?{urlencode(query)}",
+                        prime_query=None,
+                        kind="listing",
+                    )
+                except CentraleError:
+                    if attempt == 0:
+                        continue
+                    break
+                if response.status_code >= 400:
+                    break
+                body = self._json_body(response)
+                if isinstance(body, dict) and isinstance(body.get("hits"), list):
+                    with self._lock:
+                        self._traffic["batch_listing_calls"] += 1
+                    self._remember_raw_items(body["hits"])
+                break
+
     def _listing_json(self, ref: str) -> dict[str, Any] | None:
         query = {"references": ref}
         for attempt in range(2):
@@ -922,6 +1047,7 @@ class CentraleClient:
                 response = self._recherche_get(
                     f"{RECHERCHE_HOST}/v5/search?{urlencode(query)}",
                     prime_query=None,
+                    kind="listing",
                 )
             except CentraleError:
                 if attempt == 0:
@@ -1008,6 +1134,103 @@ class CentraleClient:
 
         raise CentraleError("; ".join(errors) or "No search strategy available")
 
+    def _count_traffic(
+        self,
+        response: Any,
+        url: str,
+        proxy: str | None,
+        elapsed: float | None,
+        *,
+        kind: str = "other",
+    ) -> None:
+        size = int(getattr(response, "download_size", 0) or 0)
+        log_traffic(
+            "lacentrale",
+            kind,
+            response.status_code,
+            size,
+            enc=response.headers.get("content-encoding"),
+            via=line_label(proxy),
+            ms=None if elapsed is None else elapsed * 1000,
+        )
+        with self._lock:
+            self._traffic["requests"] += 1
+            self._traffic["wire_bytes"] += size
+            if response.status_code == 200 and size > 4000 and not response.headers.get("content-encoding"):
+                self._traffic["uncompressed"] += 1
+
+    def _rest_line(self, proxy: str | None, reason: str) -> None:
+        if not proxy:
+            return
+        self._pool.rest(proxy)
+        with self._lock:
+            self._traffic["line_switches"] += 1
+        logger.warning(
+            "lacentrale: %s on %s, line rested (%d/%d resting)",
+            reason,
+            line_label(proxy),
+            self._pool.stats()["resting"],
+            len(self._pool),
+        )
+
+    def _pick_recherche_proxy(self) -> str | None:
+        if not self._pool:
+            return None
+        ttl = max(0.0, float(self.settings.centrale_session_ttl))
+        now = time.monotonic()
+        with self._lock:
+            warm_candidates = {
+                line
+                for line, entry in self._recherche_sessions.items()
+                if line is not None and not entry[2] and ttl > 0 and now - entry[1] < ttl
+            }
+        if warm_candidates:
+            gap = min(max(0.0, float(self.settings.centrale_min_interval)), float(self.settings.centrale_proxy_line_gap))
+            preferred = self._pool.acquire_preferred(warm_candidates, min_gap=gap)
+            if preferred is not None:
+                return preferred
+        line, wait = self._pool.acquire()
+        if wait > 0:
+            time.sleep(wait)
+        return line
+
+    def _acquire_recherche_session(self, proxy: str | None) -> requests.Session:
+        ttl = max(0.0, float(self.settings.centrale_session_ttl))
+        expired_ip = self._pool.session_expired(proxy)
+        with self._lock:
+            entry = self._recherche_sessions.get(proxy)
+            if entry is not None and not expired_ip and ttl > 0 and time.monotonic() - entry[1] < ttl:
+                entry[2] = True
+                return entry[0]
+            self._drop_recherche_session_locked(proxy)
+        # Resolve headers outside _lock (may fetch the JS bundle once to extract the public key).
+        headers = self._headers(json_accept=True, api=True)
+        session = requests.Session(impersonate=random.choice(self.settings.impersonates()))
+        session.headers.update(headers)
+        if proxy:
+            session.proxies = {"http": proxy, "https": proxy}
+        with self._lock:
+            self._recherche_sessions[proxy] = [session, time.monotonic(), True]
+            return session
+
+    def _release_recherche_session(self, proxy: str | None, session: requests.Session) -> None:
+        with self._lock:
+            entry = self._recherche_sessions.get(proxy)
+            if entry is not None and entry[0] is session:
+                entry[2] = False
+
+    def _drop_recherche_session_locked(self, proxy: str | None) -> None:
+        entry = self._recherche_sessions.pop(proxy, None)
+        if entry is not None:
+            try:
+                entry[0].close()
+            except Exception:
+                pass
+
+    def _drop_recherche_session(self, proxy: str | None) -> None:
+        with self._lock:
+            self._drop_recherche_session_locked(proxy)
+
     def _ensure_recherche_session(self) -> requests.Session:
         with self._lock:
             if self._recherche_session is not None:
@@ -1015,9 +1238,6 @@ class CentraleClient:
         proxy = self._next_proxy()
         session = requests.Session(impersonate=random.choice(self.settings.impersonates()))
         session.headers.update(self._headers(json_accept=True, api=True))
-        # Deliberately cookie-less: the search API answers 200 to a clean session but 403 as
-        # soon as a stale DataDome cookie is replayed, and www.lacentrale.fr never hands out a
-        # fresh one anymore (all its HTML is blocked).
         if proxy:
             session.proxies = {"http": proxy, "https": proxy}
         with self._lock:
@@ -1031,42 +1251,69 @@ class CentraleClient:
             return session
 
     def _prime_recherche_query(self, query: dict[str, str]) -> None:
-        prime_query = dict(query)
-        prime_query.pop("page", None)
-        prime_query["aggregations"] = "REGION"
-        cache_key = urlencode(sorted(prime_query.items()))
-        ttl = max(0.0, min(float(self.settings.centrale_cache_ttl), 60.0))
-        now = time.monotonic()
-        with self._lock:
-            if self._prime_cache and ttl > 0:
-                cached_key, cached_at = self._prime_cache
-                if cached_key == cache_key and now - cached_at <= ttl:
-                    return
-        session = self._ensure_recherche_session()
-        try:
-            response = session.get(
-                f"{RECHERCHE_HOST}/v5/aggregations?{urlencode(prime_query)}",
-                timeout=self.settings.centrale_timeout,
-            )
-            if response.status_code < 400:
-                self._sync_cookies_from_session(session)
-                with self._lock:
-                    self._prime_cache = (cache_key, time.monotonic())
-        except Exception as exc:
-            logger.debug("recherche prime failed: %s", exc)
+        # Kept as a no-op helper for backwards compatibility: /v5/search works cold without priming.
+        return None
 
-    def _recherche_get(self, url: str, *, prime_query: dict[str, str] | None = None) -> requests.Response:
-        if prime_query is not None:
-            self._prime_recherche_query(prime_query)
-        session = self._ensure_recherche_session()
-        self._throttle()
-        response = session.get(url, timeout=self.settings.centrale_timeout, allow_redirects=True)
-        if response.status_code in {403, 429}:
-            with self._lock:
-                self._recherche_session = None
-            raise CentraleError(f"search API HTTP {response.status_code}")
-        self._sync_cookies_from_session(session)
-        return response
+    def _recherche_get(
+        self,
+        url: str,
+        *,
+        prime_query: dict[str, str] | None = None,
+        direct_first: bool = False,
+        kind: str = "search",
+    ) -> requests.Response:
+        # Try direct first for endpoints that don't require a residential IP (e.g. /v5/aggregations).
+        if direct_first and time.monotonic() >= self._direct_blocked_until.get(kind, 0.0):
+            direct_session = self._acquire_recherche_session(None)
+            started = time.monotonic()
+            try:
+                direct_session.cookies.clear()
+                resp = direct_session.get(url, timeout=self.settings.centrale_timeout, allow_redirects=True)
+                self._count_traffic(resp, url, None, time.monotonic() - started, kind=kind)
+                if resp.status_code < 400:
+                    return resp
+                if resp.status_code in {403, 429}:
+                    self._direct_blocked_until[kind] = time.monotonic() + 600.0
+                    self._drop_recherche_session(None)
+                    if not self._pool:
+                        raise CentraleError(f"search API HTTP {resp.status_code}")
+                else:
+                    return resp
+            except CentraleError:
+                raise
+            except Exception as exc:
+                log_traffic("lacentrale", kind, "error", 0, via="direct", ms=(time.monotonic() - started) * 1000)
+                self._drop_recherche_session(None)
+                if not self._pool:
+                    raise CentraleError(f"search API error: {exc}") from exc
+            finally:
+                self._release_recherche_session(None, direct_session)
+
+        proxy = self._pick_recherche_proxy()
+        if proxy is None:
+            self._throttle()
+        session = self._acquire_recherche_session(proxy)
+        started = time.monotonic()
+        try:
+            # Stay cookie-less: a replayed DataDome cookie causes guaranteed 403s on /v5/search.
+            session.cookies.clear()
+            response = session.get(url, timeout=self.settings.centrale_timeout, allow_redirects=True)
+            self._count_traffic(response, url, proxy, time.monotonic() - started, kind=kind)
+            if response.status_code in {403, 429}:
+                self._drop_recherche_session(proxy)
+                self._rest_line(proxy, f"HTTP {response.status_code}")
+                raise CentraleError(f"search API HTTP {response.status_code}")
+            self._pool.ok(proxy)
+            return response
+        except CentraleError:
+            raise
+        except Exception as exc:
+            log_traffic("lacentrale", kind, "error", 0, via=line_label(proxy), ms=(time.monotonic() - started) * 1000)
+            self._drop_recherche_session(proxy)
+            self._rest_line(proxy, type(exc).__name__)
+            raise CentraleError(f"search API error: {exc}") from exc
+        finally:
+            self._release_recherche_session(proxy, session)
 
     def _sync_cookies_from_session(self, session: requests.Session) -> None:
         with self._lock:
@@ -1101,7 +1348,8 @@ class CentraleClient:
                 try:
                     response = self._recherche_get(
                         f"{RECHERCHE_HOST}/v5/search?{urlencode(query)}",
-                        prime_query=query,
+                        prime_query=None,
+                        kind="search",
                     )
                     body = self._json_body(response)
                     if response.status_code >= 400:
@@ -1111,7 +1359,8 @@ class CentraleClient:
                     last_error = exc
                     if attempt >= self.settings.centrale_max_retries:
                         raise
-                    time.sleep(min(2**attempt, 4))
+                    if not self._pool:
+                        time.sleep(min(2**attempt, 4))
             if body is None:
                 raise CentraleError(str(last_error) if last_error else "search API failed")
             if not isinstance(body, dict):
@@ -1120,6 +1369,7 @@ class CentraleClient:
             hits = body.get("hits")
             if isinstance(hits, list) and (hits or total == 0):
                 self._store_json(cache_key, body)
+                self._remember_raw_items(hits)
 
         hits = body.get("hits") if isinstance(body, dict) else None
         if not isinstance(hits, list):
@@ -1605,16 +1855,28 @@ class CentraleClient:
                 self._listing_js_url = discovered[0]
             return discovered
 
+    def _extract_distance_buckets_from_js(self, js: str) -> dict[int, str]:
+        found = {int(match.group(1).rstrip("km")): match.group(1) for match in ZIP_DISTANCE_RE.finditer(js)}
+        buckets = {**DISTANCE_UI_TO_API, **found} if found else dict(DISTANCE_UI_TO_API)
+        with self._lock:
+            self._distance_buckets = buckets
+        return buckets
+
     def _get_distance_buckets(self) -> dict[int, str]:
         with self._lock:
             if self._distance_buckets is not None:
                 return self._distance_buckets
-        try:
-            js = self._request_text(self._discover_listing_js_url(), json_accept=False, use_proxy=True)
-            found = {int(match.group(1).rstrip("km")): match.group(1) for match in ZIP_DISTANCE_RE.finditer(js)}
-            buckets = {**DISTANCE_UI_TO_API, **found} if found else DISTANCE_UI_TO_API
-        except Exception:
-            buckets = DISTANCE_UI_TO_API
+        js_url = self._listing_js_url or LISTING_JS_FALLBACK
+        buckets = DISTANCE_UI_TO_API
+        for use_proxy in (False, True):
+            try:
+                js = self._request_text(js_url, json_accept=False, use_proxy=use_proxy, kind="js")
+                parsed = self._extract_distance_buckets_from_js(js)
+                if parsed:
+                    return parsed
+                break
+            except Exception:
+                continue
         with self._lock:
             self._distance_buckets = buckets
             return buckets
@@ -1639,6 +1901,7 @@ class CentraleClient:
         use_proxy: bool | None = None,
         www: bool = False,
         geoloc: bool = False,
+        kind: str | None = None,
     ) -> str:
         response = self._session_request(
             "GET",
@@ -1648,6 +1911,7 @@ class CentraleClient:
             use_proxy=use_proxy,
             www=www,
             geoloc=geoloc,
+            kind=kind,
         )
         if response.status_code >= 400:
             raise CentraleError(f"HTTP {response.status_code} for {url}")
@@ -1663,6 +1927,7 @@ class CentraleClient:
         use_proxy: bool | None = None,
         www: bool = False,
         geoloc: bool = False,
+        kind: str | None = None,
     ) -> requests.Response:
         if method.upper() != "GET":
             raise CentraleError(f"Unsupported HTTP method: {method}")
@@ -1674,9 +1939,9 @@ class CentraleClient:
             except DatadomeUnavailable as exc:
                 logger.warning("Browser-backed www fetch failed for %s: %s", url, exc)
 
+        traffic_kind = kind or ("geoloc" if geoloc else ("www" if www else ("js" if url.endswith(".js") else "other")))
         last_error = None
         for attempt in range(self.settings.centrale_max_retries + 1):
-            self._throttle()
             proxy = None
             if use_proxy is True:
                 proxy = self._next_proxy()
@@ -1684,6 +1949,8 @@ class CentraleClient:
                 "recherche.lacentrale.fr" in url or geoloc
             ):
                 proxy = self._next_proxy()
+            if proxy is None:
+                self._throttle()
             impersonate = random.choice(self.settings.impersonates())
             session = requests.Session(impersonate=impersonate)
             session.headers.update(
@@ -1694,24 +1961,35 @@ class CentraleClient:
                     session.cookies.update(self._www_cookies)
             if proxy:
                 session.proxies = {"http": proxy, "https": proxy}
+            started = time.monotonic()
             try:
                 response = session.get(url, timeout=self.settings.centrale_timeout, allow_redirects=True)
+                self._count_traffic(response, url, proxy, time.monotonic() - started, kind=traffic_kind)
                 self._sync_cookies(response)
                 body_preview = response.text[:50000] if isinstance(response.text, str) else ""
                 if response.status_code in {403, 429} or self._looks_blocked(body_preview):
                     last_error = f"blocked: HTTP {response.status_code}"
-                    time.sleep(min(2**attempt, 8))
+                    if proxy:
+                        self._rest_line(proxy, last_error)
+                    else:
+                        time.sleep(min(2**attempt, 8))
                     continue
                 if response.status_code >= 400 and response.status_code != 404:
                     last_error = f"HTTP {response.status_code}"
                     time.sleep(min(2**attempt, 8))
                     continue
+                if proxy:
+                    self._pool.ok(proxy)
                 return response
             except CentraleError:
                 raise
             except Exception as exc:
                 last_error = str(exc)
-                time.sleep(min(2**attempt, 8))
+                log_traffic("lacentrale", traffic_kind, "error", 0, via=line_label(proxy), ms=(time.monotonic() - started) * 1000)
+                if proxy:
+                    self._rest_line(proxy, type(exc).__name__)
+                else:
+                    time.sleep(min(2**attempt, 8))
             finally:
                 session.close()
         raise CentraleError(f"Request failed after retries: {last_error}")
@@ -1785,6 +2063,11 @@ class CentraleClient:
             self._last_request = time.monotonic()
 
     def _next_proxy(self) -> str | None:
+        if self._pool:
+            line, wait = self._pool.acquire()
+            if wait > 0:
+                time.sleep(wait)
+            return line
         with self._lock:
             return self._next_proxy_unlocked()
 
@@ -1838,24 +2121,111 @@ class CentraleClient:
             if now - cached_at > ttl:
                 self._json_cache.pop(key, None)
                 return None
-            return data
+            self._traffic["cache_hits"] += 1
+        log_traffic("lacentrale", "search", "cache", 0)
+        return data
 
     def _store_json(self, key: str, data: dict[str, Any]) -> None:
         max_entries = max(0, int(self.settings.centrale_cache_max_entries))
         if self.settings.centrale_cache_ttl <= 0 or max_entries <= 0:
             return
         with self._lock:
-            if len(self._json_cache) >= max_entries:
+            if len(self._json_cache) >= max_entries and key not in self._json_cache:
                 oldest = min(self._json_cache, key=lambda item: self._json_cache[item][0])
                 self._json_cache.pop(oldest, None)
             self._json_cache[key] = (time.monotonic(), data)
+
+    def _remember_raw_items(self, hits: list[Any]) -> None:
+        """Cache raw item dicts from /search or batched /listings so /listing/{ref} hits memory."""
+        ttl = max(0.0, float(self.settings.centrale_listing_cache_ttl))
+        max_entries = max(0, int(self.settings.centrale_listing_cache_max_entries))
+        if ttl <= 0 or max_entries <= 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            for hit in hits:
+                if not isinstance(hit, dict):
+                    continue
+                item = hit.get("item") if isinstance(hit.get("item"), dict) else hit
+                if not isinstance(item, dict):
+                    continue
+                ref = item.get("reference") or item.get("classifiedReference") or item.get("id")
+                if not ref:
+                    continue
+                clean_ref = str(ref).strip().upper()
+                if len(self._raw_item_cache) >= max_entries and clean_ref not in self._raw_item_cache:
+                    oldest = min(self._raw_item_cache, key=lambda k: self._raw_item_cache[k][0])
+                    self._raw_item_cache.pop(oldest, None)
+                self._raw_item_cache[clean_ref] = (now, item)
+
+    def _store_raw_item(self, ref: str, item: dict[str, Any]) -> None:
+        ttl = max(0.0, float(self.settings.centrale_listing_cache_ttl))
+        max_entries = max(0, int(self.settings.centrale_listing_cache_max_entries))
+        if ttl <= 0 or max_entries <= 0:
+            return
+        clean_ref = ref.strip().upper()
+        with self._lock:
+            if len(self._raw_item_cache) >= max_entries and clean_ref not in self._raw_item_cache:
+                oldest = min(self._raw_item_cache, key=lambda k: self._raw_item_cache[k][0])
+                self._raw_item_cache.pop(oldest, None)
+            self._raw_item_cache[clean_ref] = (time.monotonic(), item)
+
+    def _cached_raw_item(self, ref: str, *, count_hit: bool = True) -> dict[str, Any] | None:
+        ttl = max(0.0, float(self.settings.centrale_listing_cache_ttl))
+        if ttl <= 0:
+            return None
+        clean_ref = ref.strip().upper()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._raw_item_cache.get(clean_ref)
+            if not cached:
+                return None
+            cached_at, data = cached
+            if now - cached_at > ttl:
+                self._raw_item_cache.pop(clean_ref, None)
+                return None
+            if count_hit:
+                self._traffic["cache_hits"] += 1
+        if count_hit:
+            log_traffic("lacentrale", "listing", "cache", 0)
+        return data
+
+    def _cached_html_enrichment(self, ref: str) -> dict[str, Any] | None:
+        ttl = max(0.0, float(self.settings.centrale_listing_cache_ttl))
+        if ttl <= 0:
+            return None
+        clean_ref = ref.strip().upper()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._html_cache.get(clean_ref)
+            if not cached:
+                return None
+            cached_at, data = cached
+            if now - cached_at > ttl:
+                self._html_cache.pop(clean_ref, None)
+                return None
+            self._traffic["cache_hits"] += 1
+        log_traffic("lacentrale", "www", "cache", 0)
+        return data
+
+    def _store_html_enrichment(self, ref: str, data: dict[str, Any]) -> None:
+        ttl = max(0.0, float(self.settings.centrale_listing_cache_ttl))
+        max_entries = max(0, int(self.settings.centrale_listing_cache_max_entries))
+        if ttl <= 0 or max_entries <= 0:
+            return
+        clean_ref = ref.strip().upper()
+        with self._lock:
+            if len(self._html_cache) >= max_entries and clean_ref not in self._html_cache:
+                oldest = min(self._html_cache, key=lambda k: self._html_cache[k][0])
+                self._html_cache.pop(oldest, None)
+            self._html_cache[clean_ref] = (time.monotonic(), data)
 
     @staticmethod
     def _listing_cache_key(ref: str, **flags: bool) -> str:
         parts = [ref] + [f"{name}={int(value)}" for name, value in sorted(flags.items())]
         return "listing:" + ":".join(parts)
 
-    def _cached_listing(self, key: str) -> dict[str, Any] | None:
+    def _cached_listing(self, key: str, *, count_hit: bool = True) -> dict[str, Any] | None:
         ttl = max(0.0, float(self.settings.centrale_listing_cache_ttl))
         if ttl <= 0:
             return None
@@ -1868,7 +2238,11 @@ class CentraleClient:
             if now - cached_at > ttl:
                 self._listing_cache.pop(key, None)
                 return None
-            return data
+            if count_hit:
+                self._traffic["cache_hits"] += 1
+        if count_hit:
+            log_traffic("lacentrale", "listing", "cache", 0)
+        return data
 
     def _store_listing(self, key: str, data: dict[str, Any]) -> None:
         max_entries = max(0, int(self.settings.centrale_listing_cache_max_entries))
@@ -1876,7 +2250,7 @@ class CentraleClient:
         if ttl <= 0 or max_entries <= 0:
             return
         with self._lock:
-            if len(self._listing_cache) >= max_entries:
+            if len(self._listing_cache) >= max_entries and key not in self._listing_cache:
                 oldest = min(self._listing_cache, key=lambda item: self._listing_cache[item][0])
                 self._listing_cache.pop(oldest, None)
             self._listing_cache[key] = (time.monotonic(), data)
@@ -1901,6 +2275,29 @@ def extract_upstream_api_key(client: "CentraleClient") -> str:
         return client.settings.centrale_upstream_api_key
 
     errors: list[str] = []
+    # Fast path (0 proxy bytes, no browser): try the known static JS bundle directly first.
+    direct_candidates: list[str] = []
+    if client._listing_js_url:
+        direct_candidates.append(client._listing_js_url)
+    if LISTING_JS_FALLBACK not in direct_candidates:
+        direct_candidates.append(LISTING_JS_FALLBACK)
+
+    seen_urls: set[str] = set()
+    for js_url in direct_candidates:
+        seen_urls.add(js_url)
+        for use_proxy in (False, True):
+            try:
+                js_source = client._request_text(js_url, json_accept=False, use_proxy=use_proxy, kind="js")
+                client._extract_distance_buckets_from_js(js_source)
+                key = extract_api_key_from_js(js_source)
+                if key:
+                    logger.info("Upstream API key discovered from %s (proxy=%s)", js_url, use_proxy)
+                    return key
+                break  # JS downloaded cleanly but did not carry a key; discover a newer bundle below.
+            except Exception as exc:
+                errors.append(f"{js_url} (proxy={use_proxy}): {exc}")
+
+    # Slow path: only hit /listing HTML (which may trigger Camoufox) if the known bundle rotated.
     candidate_urls: list[str] = []
     try:
         listing_html = client._request_text(
@@ -1913,22 +2310,23 @@ def extract_upstream_api_key(client: "CentraleClient") -> str:
     except Exception as exc:
         errors.append(f"listing html: {exc}")
 
-    if not candidate_urls:
-        candidate_urls.extend(client._discover_listing_js_urls())
-
-    seen_urls: set[str] = set()
     for js_url in candidate_urls:
         if js_url in seen_urls:
             continue
         seen_urls.add(js_url)
-        try:
-            js_source = client._request_text(js_url, json_accept=False, use_proxy=True)
-            key = extract_api_key_from_js(js_source)
-            if key:
-                logger.info("Upstream API key discovered from %s", js_url)
-                return key
-        except Exception as exc:
-            errors.append(f"{js_url}: {exc}")
+        for use_proxy in (False, True):
+            try:
+                js_source = client._request_text(js_url, json_accept=False, use_proxy=use_proxy, kind="js")
+                client._extract_distance_buckets_from_js(js_source)
+                key = extract_api_key_from_js(js_source)
+                if key:
+                    with client._lock:
+                        client._listing_js_url = js_url
+                    logger.info("Upstream API key discovered from %s (proxy=%s)", js_url, use_proxy)
+                    return key
+                break
+            except Exception as exc:
+                errors.append(f"{js_url} (proxy={use_proxy}): {exc}")
 
     for fallback_key in (*client.settings.upstream_api_key_fallbacks(), *UPSTREAM_API_KEY_FALLBACKS):
         if fallback_key:

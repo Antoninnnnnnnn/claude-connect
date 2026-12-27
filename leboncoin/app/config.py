@@ -57,7 +57,8 @@ class Settings(BaseSettings):
     lbc_proxy_max_wait: float = Field(default=5.0, validation_alias=AliasChoices("LBC_PROXY_MAX_WAIT"))
     # Sticky session lifetime minus a margin: past it the provider swaps the IP, so the line's session is dropped.
     lbc_proxy_sticky_ttl: float = Field(default=1740.0, validation_alias=AliasChoices("LBC_PROXY_STICKY_TTL"))
-    lbc_cache_max_entries: int = Field(default=256, validation_alias=AliasChoices("LBC_CACHE_MAX_ENTRIES"))
+    lbc_cache_max_entries: int = Field(default=512, validation_alias=AliasChoices("LBC_CACHE_MAX_ENTRIES"))
+    lbc_ad_cache_max_entries: int = Field(default=2048, validation_alias=AliasChoices("LBC_AD_CACHE_MAX_ENTRIES"))
 
     @field_validator(
         "lbc_proxy",

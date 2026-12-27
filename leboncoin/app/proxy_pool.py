@@ -74,6 +74,7 @@ class ProxyPool:
         self.sticky_ttl = max(0.0, float(sticky_ttl))
         self._lock = threading.Lock()
         self._next_ok: dict[str, float] = {line: 0.0 for line in self.lines}
+        self._last_used: dict[str, float] = {}
         self._rest_until: dict[str, float] = {}
         self._born: dict[str, float] = {}
         self._uses: dict[str, int] = {line: 0 for line in self.lines}
@@ -106,9 +107,33 @@ class ProxyPool:
                 start = now + self.max_wait
                 self.saturated += 1
             self._next_ok[choice] = start + self.min_gap
+            self._last_used[choice] = start
             self._uses[choice] += 1
             self._born.setdefault(choice, start)
             return choice, max(0.0, start - now)
+
+    def acquire_preferred(self, candidates: set[str], *, min_gap: float | None = None) -> str | None:
+        """Pick the least-recently-used ready line from `candidates` without waiting, or None."""
+        if not self.lines or not candidates:
+            return None
+        gap = self.min_gap if min_gap is None else max(0.0, float(min_gap))
+        with self._lock:
+            now = time.monotonic()
+            ready = [
+                line
+                for line in candidates
+                if line in self._next_ok
+                and self._rest_until.get(line, 0.0) <= now
+                and now - self._last_used.get(line, 0.0) >= gap
+            ]
+            if not ready:
+                return None
+            choice = min(ready, key=lambda line: self._last_used.get(line, 0.0))
+            self._last_used[choice] = now
+            self._next_ok[choice] = max(self._next_ok[choice], now + self.min_gap)
+            self._uses[choice] += 1
+            self._born.setdefault(choice, now)
+            return choice
 
     def rest(self, line: str | None, seconds: float | None = None) -> None:
         """Rest a failing line (backoff by consecutive strikes), or `seconds` for a light, strike-free penalty."""

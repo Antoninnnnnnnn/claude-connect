@@ -56,16 +56,25 @@ class Settings(BaseSettings):
         default=3,
         validation_alias=AliasChoices("CENTRALE_MAX_PAGES_PER_SEARCH"),
     )
-    centrale_cache_ttl: float = Field(default=20.0, validation_alias=AliasChoices("CENTRALE_CACHE_TTL"))
-    centrale_cache_max_entries: int = Field(default=256, validation_alias=AliasChoices("CENTRALE_CACHE_MAX_ENTRIES"))
+    centrale_cache_ttl: float = Field(default=120.0, validation_alias=AliasChoices("CENTRALE_CACHE_TTL"))
+    centrale_cache_max_entries: int = Field(default=512, validation_alias=AliasChoices("CENTRALE_CACHE_MAX_ENTRIES"))
     centrale_listing_cache_ttl: float = Field(
         default=3600.0,
         validation_alias=AliasChoices("CENTRALE_LISTING_CACHE_TTL"),
     )
     centrale_listing_cache_max_entries: int = Field(
-        default=128,
+        default=2048,
         validation_alias=AliasChoices("CENTRALE_LISTING_CACHE_MAX_ENTRIES"),
     )
+    proxy_pool_file: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("CENTRALE_PROXY_FILE", "PROXY_POOL_FILE"),
+    )
+    centrale_proxy_line_gap: float = Field(default=5.0, validation_alias=AliasChoices("CENTRALE_PROXY_LINE_GAP"))
+    centrale_proxy_rest: float = Field(default=60.0, validation_alias=AliasChoices("CENTRALE_PROXY_REST"))
+    centrale_proxy_sticky_ttl: float = Field(default=1740.0, validation_alias=AliasChoices("CENTRALE_PROXY_STICKY_TTL"))
+    centrale_proxy_max_wait: float = Field(default=5.0, validation_alias=AliasChoices("CENTRALE_PROXY_MAX_WAIT"))
+    centrale_session_ttl: float = Field(default=600.0, validation_alias=AliasChoices("CENTRALE_SESSION_TTL"))
     centrale_listing_max_workers: int = Field(
         default=4,
         validation_alias=AliasChoices("CENTRALE_LISTING_MAX_WORKERS"),
@@ -186,12 +195,17 @@ class Settings(BaseSettings):
         return clean or None
 
     def proxy_urls(self) -> list[str]:
+        from app.proxy_pool import load_proxy_file, parse_proxy_line
+
+        pool = load_proxy_file(self.proxy_pool_file)
+        if pool:
+            return pool
         values: list[str] = []
         for raw in [self.centrale_proxies, self.lbc_proxies]:
             if raw:
                 for part in raw.replace("\n", ",").replace(";", ",").split(","):
-                    clean = part.strip()
-                    if clean:
+                    clean = parse_proxy_line(part)
+                    if clean and clean not in values:
                         values.append(clean)
         for value in [
             self.centrale_proxy,
@@ -201,8 +215,9 @@ class Settings(BaseSettings):
             self.evomi_proxy,
             self.vinted_proxy,
         ]:
-            if value and value not in values:
-                values.append(value)
+            clean = parse_proxy_line(value) if value else None
+            if clean and clean not in values:
+                values.append(clean)
         return values
 
     def impersonates(self) -> list[str]:

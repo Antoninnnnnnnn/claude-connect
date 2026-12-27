@@ -37,6 +37,8 @@ from typing import Callable
 from curl_cffi import requests
 
 from app.config import Settings
+from app.proxy_pool import line_label
+from app.traffic_log import log_traffic
 
 
 logger = logging.getLogger(__name__)
@@ -144,6 +146,10 @@ class WwwFetcher:
     def _run_mint(self) -> dict[str, object]:
         """Spawn the browser and return a fresh token. Holds no lock."""
         proxy = self.settings.centrale_browser_proxy or self.settings.centrale_proxy or ""
+        if not proxy:
+            pool = self.settings.proxy_urls()
+            if pool:
+                proxy = pool[0]
         cmd: list[str] = []
         if self.settings.centrale_browser_xvfb:
             cmd += ["xvfb-run", "-a"]
@@ -314,7 +320,18 @@ class WwwFetcher:
                 for name, value in cookies.items():
                     session.cookies.set(str(name), str(value), domain=".lacentrale.fr")
                 self._throttle()
+                started = time.monotonic()
                 response = session.get(url, timeout=self.settings.centrale_timeout, allow_redirects=True)
+                size = int(getattr(response, "download_size", 0) or 0)
+                log_traffic(
+                    "lacentrale",
+                    "www",
+                    response.status_code,
+                    size,
+                    enc=response.headers.get("content-encoding"),
+                    via=line_label(proxy),
+                    ms=(time.monotonic() - started) * 1000,
+                )
                 body = response.text if isinstance(response.text, str) else ""
                 if response.status_code in {403, 429} or looks_blocked(body):
                     last_error = f"blocked: HTTP {response.status_code}"
