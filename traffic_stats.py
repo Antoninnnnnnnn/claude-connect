@@ -91,7 +91,7 @@ def status_bucket(status) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("since", nargs="?", default="24h")
-    ap.add_argument("--svc", choices=["vinted", "leboncoin", "ubereats"])
+    ap.add_argument("--svc", choices=["vinted", "leboncoin", "ubereats", "youtube"])
     ap.add_argument("--lines", action="store_true", help="détail par ligne proxy")
     args = ap.parse_args()
 

@@ -24,15 +24,23 @@ class Settings(BaseSettings):
 
     yt_proxy: str | None = Field(default=None, validation_alias=AliasChoices("YT_PROXY"))
     yt_proxies: str | None = Field(default=None, validation_alias=AliasChoices("YT_PROXIES"))
+    proxy_pool_file: str | None = Field(default=None, validation_alias=AliasChoices("YT_PROXY_FILE", "PROXY_POOL_FILE"))
     decodo_proxy: str | None = Field(default=None, validation_alias=AliasChoices("DECODO_PROXY"))
     dataimpulse_proxy: str | None = Field(default=None, validation_alias=AliasChoices("DATAIMPULSE_PROXY"))
     evomi_proxy: str | None = Field(default=None, validation_alias=AliasChoices("EVOMI_PROXY"))
 
     # YouTube refuses transcripts to most datacenter IPs, so requests go through the proxy
     # pool when one is configured. YT_DIRECT_FIRST tries the server's own IP before spending
-    # residential bandwidth; YT_ALLOW_DIRECT_FALLBACK tries it after the pool gave up.
+    # residential bandwidth (per endpoint scope, with a cooldown after a direct block);
+    # YT_ALLOW_DIRECT_FALLBACK tries it after the pool gave up.
     yt_direct_first: bool = Field(default=False, validation_alias=AliasChoices("YT_DIRECT_FIRST"))
     yt_allow_direct_fallback: bool = Field(default=False, validation_alias=AliasChoices("YT_ALLOW_DIRECT_FALLBACK"))
+    yt_direct_cooldown: float = Field(default=900.0, ge=0, validation_alias=AliasChoices("YT_DIRECT_COOLDOWN"))
+    yt_proxy_rest: float = Field(default=300.0, ge=0, validation_alias=AliasChoices("YT_PROXY_REST"))
+    # Fetch timedtext caption XML directly from the server IP first (0 proxy bytes), falling
+    # back to the proxy session automatically if direct fails.
+    yt_direct_captions: bool = Field(default=True, validation_alias=AliasChoices("YT_DIRECT_CAPTIONS"))
+    yt_traffic_log: bool = Field(default=True, validation_alias=AliasChoices("YT_TRAFFIC_LOG"))
 
     # The library sets no timeout at all: a tarpitted proxy would hang a worker forever.
     # yt_timeout bounds each HTTP request, yt_deadline the whole call across retries:
@@ -73,7 +81,7 @@ class Settings(BaseSettings):
     # Upstream pages one call may fetch to reach `limit` (~20 results per search page, ~30 per channel page).
     yt_max_pages: int = Field(default=5, validation_alias=AliasChoices("YT_MAX_PAGES"))
 
-    @field_validator("yt_proxy", "yt_proxies", "decodo_proxy", "dataimpulse_proxy", "evomi_proxy", mode="before")
+    @field_validator("yt_proxy", "yt_proxies", "proxy_pool_file", "decodo_proxy", "dataimpulse_proxy", "evomi_proxy", mode="before")
     @classmethod
     def blank_to_none(cls, value: str | None) -> str | None:
         if value is None:
@@ -82,15 +90,26 @@ class Settings(BaseSettings):
         return clean or None
 
     def proxy_urls(self) -> list[str]:
+        from app.proxy_pool import load_proxy_file, parse_proxy_line
+
         values: list[str] = []
+
+        def add(raw: str | None) -> None:
+            if not raw:
+                return
+            url = parse_proxy_line(raw)
+            if url and url not in values:
+                values.append(url)
+
         if self.yt_proxies:
             for part in self.yt_proxies.replace("\n", ",").replace(";", ",").split(","):
-                clean = part.strip()
-                if clean and clean not in values:
-                    values.append(clean)
-        for value in [self.yt_proxy, self.decodo_proxy, self.dataimpulse_proxy, self.evomi_proxy]:
-            if value and value not in values:
-                values.append(value)
+                add(part)
+        add(self.yt_proxy)
+        for line in load_proxy_file(self.proxy_pool_file):
+            if line not in values:
+                values.append(line)
+        for value in [self.decodo_proxy, self.dataimpulse_proxy, self.evomi_proxy]:
+            add(value)
         return values
 
     def default_languages(self) -> list[str]:

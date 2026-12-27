@@ -23,12 +23,31 @@ from app.video_id import watch_url
 
 
 INNERTUBE_URL = "https://www.youtube.com/youtubei/v1"
-# The player call for /video: 3-5 KB instead of the ~100 KB full answer.
+# The player call for /video: 2 KB wire instead of the ~100 KB full answer.
 VIDEO_FIELD_MASK = (
     "playabilityStatus(status,reason),"
     "videoDetails(videoId,title,author,channelId,lengthSeconds,viewCount,shortDescription,keywords,isLiveContent),"
     "microformat(playerMicroformatRenderer(publishDate,uploadDate,category))"
 )
+# Search items only: ~3-5 KB wire instead of ~90 KB (drops thumbnails, menus, shelves, topbar).
+_SEARCH_ITEM_MASK = (
+    "videoRenderer(videoId,title,ownerText,longBylineText,shortBylineText,lengthText,viewCountText,publishedTimeText),"
+    "lockupViewModel("
+    "contentId,contentType,"
+    "metadata.lockupMetadataViewModel(title,metadata.contentMetadataViewModel.metadataRows),"
+    "contentImage.collectionThumbnailViewModel.primaryThumbnail.thumbnailViewModel.overlays,"
+    "contentImage.thumbnailViewModel.overlays"
+    "),"
+    "shortsLockupViewModel(entityId,onTap,overlayMetadata),"
+    "channelRenderer(channelId,title,subscriberCountText,videoCountText,descriptionSnippet)"
+)
+SEARCH_FIELD_MASK = (
+    f"contents.twoColumnSearchResultsRenderer.primaryContents.sectionListRenderer.contents("
+    f"itemSectionRenderer.contents({_SEARCH_ITEM_MASK}),continuationItemRenderer),"
+    f"onResponseReceivedCommands.appendContinuationItemsAction.continuationItems("
+    f"itemSectionRenderer.contents({_SEARCH_ITEM_MASK}),continuationItemRenderer)"
+)
+RESOLVE_FIELD_MASK = "endpoint.browseEndpoint.browseId"
 
 # Channel tab -> browse params, as sent by youtube.com's tab bar.
 CHANNEL_TABS = {
@@ -445,6 +464,23 @@ def parse_playlist_info(payload: dict[str, Any], playlist_id: str) -> dict[str, 
             "url": f"https://www.youtube.com/playlist?list={playlist_id}",
         }
     )
+
+
+_AGE_RESTRICTED_MARKERS = ("age", "âge", "inappropriate", "inappropri")
+
+
+def is_bot_block(payload: dict[str, Any]) -> bool:
+    """True when /player rejected the egress IP with a bot check instead of metadata."""
+    playability = payload.get("playabilityStatus")
+    if not isinstance(playability, dict) or playability.get("status") != "LOGIN_REQUIRED":
+        return False
+    details = payload.get("videoDetails")
+    if isinstance(details, dict) and details.get("videoId"):
+        return False
+    reason = str(playability.get("reason") or "").lower()
+    if any(marker in reason for marker in _AGE_RESTRICTED_MARKERS):
+        return False
+    return True
 
 
 def parse_video(payload: dict[str, Any]) -> dict[str, Any] | None:

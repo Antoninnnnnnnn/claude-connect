@@ -88,8 +88,17 @@ def split_languages(value: str | None) -> list[str] | None:
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    proxy_count = len(settings.proxy_urls())
-    return {"ok": True, "data": {"status": "up", "proxy_configured": proxy_count > 0, "proxy_count": proxy_count}}
+    stats = youtube.stats()
+    proxy_count = stats["proxy_pool"]["lines"]
+    return {
+        "ok": True,
+        "data": {
+            "status": "up",
+            "proxy_configured": proxy_count > 0,
+            "proxy_count": proxy_count,
+            **stats,
+        },
+    }
 
 
 @app.get("/languages", dependencies=[Depends(require_api_key)])

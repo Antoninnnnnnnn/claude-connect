@@ -35,6 +35,15 @@ class LightPathUnsupported(RuntimeError):
     """YouTube refused or reshaped the masked request: use the full library path."""
 
 
+def _looks_like_html_block(response: requests.Response) -> bool:
+    """True for Google's HTML 'Sorry...' IP-block page (as opposed to a JSON API error)."""
+    ctype = (response.headers.get("content-type") or "").lower()
+    if "html" in ctype:
+        return True
+    body = (response.content or b"").lstrip()[:64].lower()
+    return body.startswith((b"<!doctype html", b"<html"))
+
+
 class LightFetcher(TranscriptListFetcher):
     def __init__(self, http_client: requests.Session):
         super().__init__(http_client, proxy_config=None)
@@ -48,6 +57,10 @@ class LightFetcher(TranscriptListFetcher):
         )
         status = response.status_code
         if status == 429:
+            raise IpBlocked(video_id)
+        if status == 403 and _looks_like_html_block(response):
+            # Google's IP block serves an HTML "Sorry..." page with HTTP 403:
+            # rotating egress fixes it; falling back to the 1.6 MB watch page does not.
             raise IpBlocked(video_id)
         if status >= 500:
             raise YouTubeRequestFailed(video_id, requests.HTTPError(f"{status} Server Error"))

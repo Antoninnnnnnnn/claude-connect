@@ -2,6 +2,7 @@ import json
 import logging
 import threading
 import time
+import zlib
 from typing import Any, Callable, TypeVar
 
 import requests
@@ -10,6 +11,7 @@ from youtube_transcript_api import (
     CouldNotRetrieveTranscript,
     FailedToCreateConsentCookie,
     InvalidVideoId,
+    IpBlocked,
     PoTokenRequired,
     RequestBlocked,
     TranscriptsDisabled,
@@ -22,6 +24,8 @@ from youtube_transcript_api import (
 from app import innertube
 from app.config import Settings
 from app.light import full_api_factory, light_api_factory
+from app.proxy_pool import ProxyPool, line_label
+from app.traffic_log import log_traffic
 from app.video_id import watch_url
 
 
@@ -38,7 +42,7 @@ T = TypeVar("T")
 
 
 class InnertubeBlocked(Exception):
-    """innertube answered 429/403: this egress IP is throttled or flagged."""
+    """innertube answered 429/403 or LOGIN_REQUIRED bot check: this egress IP is flagged."""
 
 
 # A new exit IP can fix these: YouTube flagged the IP, or the proxy itself failed.
@@ -66,18 +70,107 @@ class YouTubeError(RuntimeError):
         self.extra = extra
 
 
-class TimeoutSession(requests.Session):
-    """requests.Session with a default timeout: the library never passes one.
+def _classify_url(url: str) -> str:
+    if "/youtubei/v1/search" in url:
+        return "search"
+    if "/youtubei/v1/player" in url:
+        return "player"
+    if "/youtubei/v1/browse" in url:
+        return "browse"
+    if "/navigation/resolve_url" in url:
+        return "resolve"
+    if "/api/timedtext" in url:
+        return "captions"
+    if "/oembed" in url:
+        return "oembed"
+    if "/watch" in url:
+        return "watch"
+    return "other"
 
-    One attempt makes 3-4 requests (watch page, innertube, captions, oEmbed), so a
-    per-request timeout alone does not bound the call. `deadline` (monotonic) caps
-    every request to the time left for the whole call.
+
+def _consume_wire(response: requests.Response) -> tuple[int, str | None]:
+    """Read raw (compressed) bytes from a streamed Response and populate `response._content`."""
+    enc = response.headers.get("content-encoding")
+    raw_stream = getattr(response, "raw", None)
+    if raw_stream is None or not hasattr(raw_stream, "read"):
+        return len(response.content or b""), enc
+    wire = raw_stream.read(decode_content=False)
+    wire_len = len(wire)
+    if enc == "gzip":
+        try:
+            body = zlib.decompress(wire, 16 + zlib.MAX_WBITS)
+        except zlib.error:
+            body = wire
+    elif enc == "deflate":
+        try:
+            body = zlib.decompress(wire)
+        except zlib.error:
+            try:
+                body = zlib.decompress(wire, -zlib.MAX_WBITS)
+            except zlib.error:
+                body = wire
+    else:
+        body = wire
+    response._content = body
+    response._content_consumed = True
+    return wire_len, enc
+
+
+class TimeoutSession(requests.Session):
+    """requests.Session with a default timeout, exact wire-byte accounting, and optional
+    direct caption downloads.
+
+    One attempt makes 2-4 requests (innertube, captions, oEmbed), so a per-request
+    timeout alone does not bound the call. `deadline` (monotonic) caps every request
+    to the time left for the whole call.
     """
 
-    def __init__(self, timeout: float, deadline: float | None = None):
+    def __init__(
+        self,
+        timeout: float,
+        deadline: float | None = None,
+        *,
+        on_response: Callable[[str, int | str, int, str | None, str, float], None] | None = None,
+        route_label: str = "direct",
+        direct_captions: bool = False,
+        on_direct_captions_block: Callable[[], None] | None = None,
+    ):
         super().__init__()
         self._timeout = timeout
         self._deadline = deadline
+        self._on_response = on_response
+        self._route_label = route_label
+        self._direct_captions = direct_captions
+        self._on_direct_captions_block = on_direct_captions_block
+
+    def _try_direct_caption(self, url: str, timeout: float, kwargs: dict[str, Any]) -> requests.Response | None:
+        """Fetch timedtext XML directly (0 proxy bytes); return None to fall back to proxy."""
+        started = time.monotonic()
+        direct = requests.Session()
+        direct.trust_env = False
+        try:
+            headers = dict(self.headers)
+            if kwargs.get("headers"):
+                headers.update(kwargs["headers"])
+            resp = direct.get(url, headers=headers, params=kwargs.get("params"), timeout=timeout, stream=True)
+            wire_len, enc = _consume_wire(resp)
+            elapsed = (time.monotonic() - started) * 1000
+            if self._on_response is not None:
+                self._on_response("captions", resp.status_code, wire_len, enc, "direct", elapsed)
+            body = resp.content or b""
+            is_html = body.lstrip()[:64].lower().startswith((b"<!doctype html", b"<html"))
+            if resp.status_code == 200 and body and not is_html:
+                return resp
+            if resp.status_code in (403, 429) or is_html:
+                if self._on_direct_captions_block is not None:
+                    self._on_direct_captions_block()
+            return None
+        except requests.RequestException:
+            if self._on_response is not None:
+                self._on_response("captions", "error", 0, None, "direct", (time.monotonic() - started) * 1000)
+            return None
+        finally:
+            direct.close()
 
     def request(self, method, url, **kwargs):  # type: ignore[override]
         timeout = kwargs.get("timeout") or self._timeout
@@ -87,7 +180,36 @@ class TimeoutSession(requests.Session):
                 raise requests.Timeout("call deadline exceeded")
             timeout = min(timeout, remaining)
         kwargs["timeout"] = timeout
-        return super().request(method, url, **kwargs)
+
+        url_str = str(url)
+        if self._direct_captions and str(method).upper() == "GET" and self.proxies and "/api/timedtext" in url_str:
+            direct_resp = self._try_direct_caption(url_str, timeout, kwargs)
+            if direct_resp is not None:
+                return direct_resp
+
+        if self._on_response is None:
+            return super().request(method, url, **kwargs)
+
+        kind = _classify_url(url_str)
+        via = self._route_label if self.proxies else "direct"
+        started = time.monotonic()
+        want_stream = "stream" not in kwargs
+        if want_stream:
+            kwargs["stream"] = True
+        try:
+            response = super().request(method, url, **kwargs)
+        except Exception:
+            self._on_response(kind, "error", 0, None, via, (time.monotonic() - started) * 1000)
+            raise
+        if response is None:
+            return response
+        if want_stream and isinstance(response, requests.Response):
+            wire_len, enc = _consume_wire(response)
+        else:
+            wire_len = len(getattr(response, "content", b"") or b"")
+            enc = getattr(response, "headers", {}).get("content-encoding")
+        self._on_response(kind, getattr(response, "status_code", "?"), wire_len, enc, via, (time.monotonic() - started) * 1000)
+        return response
 
 
 def track_info(transcript: Any) -> dict[str, Any]:
@@ -134,6 +256,14 @@ def language_miss(tracks: list[dict[str, Any]], wanted: list[str]) -> "YouTubeEr
     )
 
 
+def _endpoint_scope(endpoint: str) -> str:
+    if endpoint == "player":
+        return "player"
+    if endpoint == "search":
+        return "search"
+    return "browse"
+
+
 class YouTubeClient:
     def __init__(self, settings: Settings, api_factory: Callable[[requests.Session, str | None], Any] | None = None):
         self.settings = settings
@@ -142,14 +272,34 @@ class YouTubeClient:
         # Pacing gets its own lock so a cache hit never queues behind a throttle sleep.
         self._throttle_lock = threading.Lock()
         self._last_request = 0.0
-        self._proxy_index = 0
+        self._pool = ProxyPool(settings.proxy_urls(), rest=settings.yt_proxy_rest)
+        self._direct_cooldown_until: dict[str, float] = {}
         self._cache: dict[Any, tuple[float, Any]] = {}
         self._browse_cache: dict[Any, tuple[float, Any]] = {}
+        self._traffic: dict[str, int] = {
+            "requests": 0,
+            "proxy_requests": 0,
+            "direct_requests": 0,
+            "wire_bytes": 0,
+            "proxy_wire_bytes": 0,
+            "cache_hits": 0,
+        }
 
     # ------------------------------------------------------------------ public
 
+    def stats(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            cooled = sorted(scope for scope, until in self._direct_cooldown_until.items() if until > now)
+            traffic = dict(self._traffic)
+        return {
+            "proxy_pool": self._pool.stats(),
+            "traffic": traffic,
+            "direct_cooldown": cooled,
+        }
+
     def languages(self, video_id: str) -> dict[str, Any]:
-        cached = self._cached(("languages", video_id))
+        cached = self._cached(("languages", video_id), kind="player")
         if cached is not None:
             return {"video_id": video_id, "cached": True, **cached}
 
@@ -175,7 +325,7 @@ class YouTubeClient:
             index, fallback = pick_track(tracks, wanted, strict)
             if index is None:
                 raise language_miss(tracks, wanted)
-            cached = self._cached(self._transcript_key(video_id, tracks[index]))
+            cached = self._cached(self._transcript_key(video_id, tracks[index]), kind="captions")
             if cached is not None:
                 return {**cached, "fallback": fallback, "available_languages": tracks, "cached": True}
 
@@ -234,7 +384,13 @@ class YouTubeClient:
         params = innertube.search_params(type=type, duration=duration, upload=upload, sort=sort)
         if params:
             body["params"] = params
-        return self._paged("search", lambda: self._innertube("search", body, f"search {query!r}"), limit, cursor)
+        return self._paged(
+            "search",
+            lambda: self._innertube_masked("search", body, f"search {query!r}", innertube.SEARCH_FIELD_MASK),
+            limit,
+            cursor,
+            field_mask=innertube.SEARCH_FIELD_MASK,
+        )
 
     def channel(self, channel: str, *, tab: str, sort: str, limit: int, cursor: str | None) -> dict[str, Any]:
         """A channel tab's items, plus the channel header on the first page.
@@ -309,7 +465,9 @@ class YouTubeClient:
         if kind == "id":
             return value
         try:
-            payload = self._innertube("navigation/resolve_url", {"url": value}, f"resolve {value}")
+            payload = self._innertube_masked(
+                "navigation/resolve_url", {"url": value}, f"resolve {value}", innertube.RESOLVE_FIELD_MASK
+            )
         except YouTubeError as exc:
             if exc.code in ("not_found", "upstream_rejected"):
                 raise YouTubeError(404, "channel_not_found", f"No channel at {value}.") from exc
@@ -319,12 +477,31 @@ class YouTubeClient:
             raise YouTubeError(404, "channel_not_found", f"No channel at {value}.")
         return browse_id
 
+    def _innertube_masked(
+        self,
+        endpoint: str,
+        body: dict[str, Any],
+        label: str,
+        field_mask: str | None,
+    ) -> dict[str, Any]:
+        if not field_mask:
+            return self._innertube(endpoint, body, label)
+        try:
+            return self._innertube(endpoint, body, label, headers={"X-Goog-FieldMask": field_mask})
+        except YouTubeError as exc:
+            if exc.code != "upstream_rejected":
+                raise
+            logger.warning("FieldMask rejected for %s, falling back to unmasked response", label)
+            return self._innertube(endpoint, body, label)
+
     def _paged(
         self,
         endpoint: str,
         first: Callable[[], dict[str, Any]],
         limit: int,
         cursor: str | None,
+        *,
+        field_mask: str | None = None,
     ) -> dict[str, Any]:
         """Collect at least `limit` items across upstream pages, then cut exactly.
 
@@ -337,7 +514,10 @@ class YouTubeClient:
         items: list[dict[str, Any]] = []
         next_cursor: str | None = None
         for _ in range(max(1, self.settings.yt_max_pages)):
-            payload = self._innertube(endpoint, {"continuation": token}, "page") if token else first()
+            if token:
+                payload = self._innertube_masked(endpoint, {"continuation": token}, "page", field_mask)
+            else:
+                payload = first()
             page, page_next = innertube.parse_items(payload)
             remaining = page[offset:]
             room = limit - len(items)
@@ -357,54 +537,102 @@ class YouTubeClient:
 
     # ---------------------------------------------------------------- upstream
 
-    def _routes(self) -> list[str | None]:
-        """Egress for each attempt of one call, in order. None means the server's own IP.
-
-        The server IP is tried at most once: retrying a blocked IP gains nothing,
-        while each retry through a rotating residential gateway draws a new exit IP.
-        """
-        proxies = self.settings.proxy_urls()
-        if not proxies:
-            return [None]
+    def _direct_allowed(self, scope: str) -> bool:
         with self._lock:
-            start = self._proxy_index % len(proxies)
-            self._proxy_index += 1
-        attempts = max(1, self.settings.yt_max_retries)
-        routes: list[str | None] = [proxies[(start + offset) % len(proxies)] for offset in range(attempts)]
-        if self.settings.yt_direct_first:
-            return [None, *routes]
-        if self.settings.yt_allow_direct_fallback:
-            return [*routes, None]
-        return routes
+            return time.monotonic() >= self._direct_cooldown_until.get(scope, 0.0)
+
+    def _cool_direct(self, scope: str) -> None:
+        cooldown = float(self.settings.yt_direct_cooldown)
+        if cooldown <= 0:
+            return
+        with self._lock:
+            self._direct_cooldown_until[scope] = time.monotonic() + cooldown
+
+    def _record_traffic(
+        self,
+        kind: str,
+        status: int | str,
+        wire_bytes: int,
+        enc: str | None,
+        via: str,
+        elapsed_ms: float,
+    ) -> None:
+        with self._lock:
+            self._traffic["requests"] += 1
+            self._traffic["wire_bytes"] += wire_bytes
+            if via == "direct":
+                self._traffic["direct_requests"] += 1
+            else:
+                self._traffic["proxy_requests"] += 1
+                self._traffic["proxy_wire_bytes"] += wire_bytes
+        if self.settings.yt_traffic_log:
+            log_traffic("youtube", kind, status, wire_bytes, enc=enc, via=via, ms=elapsed_ms)
 
     def _with_retries(self, video_id: str, work: Callable[[Any, requests.Session], dict[str, Any]]) -> dict[str, Any]:
         """Transcript attempts: a fresh YouTubeTranscriptApi per attempt is required, not
         just convenient: the library is not thread-safe, and endpoints run in the anyio
         thread pool."""
-        return self._attempts(video_id, lambda session, route: work(self._api_factory(session, route), session))
+        return self._attempts(
+            video_id,
+            lambda session, route: work(self._api_factory(session, route), session),
+            scope="player",
+        )
 
-    def _attempts(self, label: str, work: Callable[[requests.Session, str | None], T]) -> T:
+    def _plan_slots(self, scope: str) -> list[str]:
+        """Attempt kinds in order: 'direct' or 'proxy'."""
+        if not self._pool:
+            return ["direct"]
+        proxy_attempts = ["proxy"] * max(1, self.settings.yt_max_retries)
+        if self.settings.yt_direct_first and self._direct_allowed(scope):
+            return ["direct", *proxy_attempts]
+        if self.settings.yt_allow_direct_fallback and not self.settings.yt_direct_first:
+            return [*proxy_attempts, "direct"]
+        return proxy_attempts
+
+    def _attempts(self, label: str, work: Callable[[requests.Session, str | None], T], *, scope: str = "all") -> T:
         """Run `work` on a fresh session per attempt, moving egress on block."""
-        routes = self._routes()
+        slots = self._plan_slots(scope)
         deadline = time.monotonic() + max(1.0, float(self.settings.yt_deadline))
         last_error: Exception | None = None
-        for attempt, route in enumerate(routes, start=1):
+        tried_proxies: set[str] = set()
+        for attempt, slot in enumerate(slots, start=1):
             if time.monotonic() >= deadline:
                 break
+            if slot == "direct":
+                route: str | None = None
+            else:
+                route = self._pool.pick(scope=scope, exclude=tried_proxies)
+                if route is not None:
+                    tried_proxies.add(route)
             self._throttle()
-            session = TimeoutSession(self.settings.yt_timeout, deadline)
+            session = TimeoutSession(
+                self.settings.yt_timeout,
+                deadline,
+                on_response=self._record_traffic,
+                route_label=line_label(route),
+                direct_captions=bool(route and self.settings.yt_direct_captions and self._direct_allowed("captions")),
+                on_direct_captions_block=lambda: self._cool_direct("captions"),
+            )
             try:
-                return work(session, route)
+                result = work(session, route)
+                if route is not None:
+                    self._pool.ok(route, scope=scope)
+                return result
             except YouTubeError:
                 raise
             except RETRYABLE as exc:
                 last_error = exc
+                if route is None:
+                    self._cool_direct(scope)
+                else:
+                    rest_scope = self._rest_scope_for(exc, scope)
+                    self._pool.rest(route, scope=rest_scope)
                 logger.warning(
                     "YouTube attempt %d/%d for %s via %s failed: %s",
                     attempt,
-                    len(routes),
+                    len(slots),
                     label,
-                    "proxy" if route else "direct",
+                    line_label(route),
                     type(exc).__name__,
                 )
             except CouldNotRetrieveTranscript as exc:
@@ -412,6 +640,16 @@ class YouTubeClient:
             finally:
                 session.close()
         raise map_error(last_error) from last_error
+
+    @staticmethod
+    def _rest_scope_for(exc: Exception, scope: str) -> str:
+        """Bot checks on /player (LOGIN_REQUIRED) only taint `player`; 403/429/network taint all scopes."""
+        if scope == "player":
+            if isinstance(exc, InnertubeBlocked) and "LOGIN_REQUIRED" in str(exc):
+                return "player"
+            if isinstance(exc, RequestBlocked) and not isinstance(exc, IpBlocked):
+                return "player"
+        return "all"
 
     def _innertube(
         self,
@@ -421,8 +659,9 @@ class YouTubeClient:
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """POST one innertube WEB call, cached briefly on its exact body."""
+        scope = _endpoint_scope(endpoint)
         key = ("innertube", endpoint, json.dumps(body, sort_keys=True), json.dumps(headers or {}, sort_keys=True))
-        cached = self._cached(key, browse=True)
+        cached = self._cached(key, browse=True, kind=scope)
         if cached is not None:
             return cached
         context = innertube.web_context(self.settings.yt_web_client_version, self.settings.yt_hl, self.settings.yt_gl)
@@ -456,9 +695,11 @@ class YouTubeClient:
                 raise requests.HTTPError("innertube answer is not JSON") from exc
             if not isinstance(payload, dict):
                 raise requests.HTTPError("innertube answer is not an object")
+            if endpoint == "player" and innertube.is_bot_block(payload):
+                raise InnertubeBlocked("LOGIN_REQUIRED")
             return payload
 
-        payload = self._attempts(label, work)
+        payload = self._attempts(label, work, scope=scope)
         self._store(key, payload, browse=True)
         return payload
 
@@ -491,7 +732,7 @@ class YouTubeClient:
             return self._browse_cache, float(self.settings.yt_browse_cache_ttl), int(self.settings.yt_browse_cache_max_entries)
         return self._cache, float(self.settings.yt_cache_ttl), int(self.settings.yt_cache_max_entries)
 
-    def _cached(self, key: Any, browse: bool = False) -> Any | None:
+    def _cached(self, key: Any, browse: bool = False, *, kind: str | None = None) -> Any | None:
         cache, ttl, _ = self._cache_for(browse)
         if ttl <= 0:
             return None
@@ -504,7 +745,11 @@ class YouTubeClient:
             if now - stored_at > ttl:
                 cache.pop(key, None)
                 return None
-            return data
+            if kind is not None:
+                self._traffic["cache_hits"] += 1
+        if kind is not None and self.settings.yt_traffic_log:
+            log_traffic("youtube", kind, "cache", 0)
+        return data
 
     def _store(self, key: Any, data: Any, browse: bool = False) -> None:
         cache, ttl, max_entries = self._cache_for(browse)
