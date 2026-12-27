@@ -18,7 +18,11 @@ def basic(user: str, password: str) -> str:
 
 def test_health_is_public(api):
     del api.headers["X-API-Key"]
-    assert api.get("/health").json()["data"] == {"status": "up", "token_configured": True}
+    assert api.get("/health").json()["data"] == {
+        "status": "up",
+        "token_configured": True,
+        "cache": {"requests": 0, "etag_hits": 0, "cache_entries": 0},
+    }
 
 
 def test_missing_key_gets_basic_challenge(api):
@@ -386,3 +390,345 @@ def test_split_ref_path():
 )
 def test_raw_media_type(path, expected):
     assert raw_media_type(path) == expected
+
+
+# --- ETag conditional caching ------------------------------------------------------
+
+
+def test_etag_304_returns_cached_payload_and_updates_health_stats(api, upstream):
+    calls = 0
+
+    def handler(request, _):
+        nonlocal calls
+        calls += 1
+        if request.headers.get("if-none-match") == '"v1"':
+            return httpx.Response(304, headers={"ETag": '"v1"'})
+        return httpx.Response(
+            200,
+            json={"full_name": "me/repo", "default_branch": "main"},
+            headers={"ETag": '"v1"'},
+        )
+
+    upstream.routes[("GET", "/repos/me/repo")] = handler
+
+    first = api.get("/me/repo").json()["data"]
+    second = api.get("/me/repo").json()["data"]
+    assert first == second
+    assert first["full_name"] == "me/repo"
+    assert calls == 2
+    assert upstream.requests[0][0].headers.get("if-none-match") is None
+    assert upstream.requests[1][0].headers.get("if-none-match") == '"v1"'
+
+    health = api.get("/health").json()["data"]["cache"]
+    assert health == {"requests": 2, "etag_hits": 1, "cache_entries": 1}
+
+
+def test_etag_200_with_new_etag_refreshes_cached_entry(api, upstream):
+    version = ["v1"]
+
+    def handler(request, _):
+        if request.headers.get("if-none-match") == f'"{version[0]}"':
+            return httpx.Response(304)
+        return httpx.Response(
+            200,
+            json={"full_name": "me/repo", "description": version[0]},
+            headers={"ETag": f'"{version[0]}"'},
+        )
+
+    upstream.routes[("GET", "/repos/me/repo")] = handler
+    assert api.get("/me/repo").json()["data"]["description"] == "v1"
+    version[0] = "v2"
+    assert api.get("/me/repo").json()["data"]["description"] == "v2"
+    assert api.get("/me/repo").json()["data"]["description"] == "v2"
+    assert upstream.requests[-1][0].headers.get("if-none-match") == '"v2"'
+    assert api.get("/health").json()["data"]["cache"]["etag_hits"] == 1
+
+
+def test_etag_lru_eviction_respects_max_entries(api, upstream, settings):
+    settings.gh_cache_max_entries = 2
+    for name in ("r1", "r2", "r3"):
+        upstream.routes[("GET", f"/repos/me/{name}")] = httpx.Response(
+            200, json={"full_name": f"me/{name}"}, headers={"ETag": f'"{name}"'}
+        )
+
+    api.get("/me/r1")
+    api.get("/me/r2")
+    # Touch r1 so r2 becomes least recently used.
+    upstream.routes[("GET", "/repos/me/r1")] = httpx.Response(304)
+    api.get("/me/r1")
+    # Adding r3 evicts r2, keeping r1 and r3.
+    api.get("/me/r3")
+
+    health = api.get("/health").json()["data"]["cache"]
+    assert health["cache_entries"] == 2
+    # Next call for r2 should NOT send If-None-Match because it was evicted.
+    api.get("/me/r2")
+    assert upstream.requests[-1][0].headers.get("if-none-match") is None
+
+
+# --- pulls, issues, search, actions/runs -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/me/repo/pulls",
+        "/me/repo/pulls/1",
+        "/me/repo/issues",
+        "/me/repo/issues/1",
+        "/me/repo/search?q=foo",
+        "/me/repo/actions/runs",
+    ],
+)
+def test_new_endpoints_enforce_api_key(api, upstream, path):
+    response = api.get(path, headers={"X-API-Key": "wrong"})
+    assert response.status_code == 401
+    assert upstream.requests == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/me/re%20po/pulls",
+        "/me/re%20po/pulls/1",
+        "/me/re%20po/issues",
+        "/me/re%20po/issues/1",
+        "/me/re%20po/search?q=foo",
+        "/me/re%20po/actions/runs",
+    ],
+)
+def test_new_endpoints_enforce_repo_name_validation(api, upstream, path):
+    response = api.get(path)
+    assert response.status_code == 422
+    assert upstream.requests == []
+
+
+def test_list_pulls_forwards_filters_and_formats_items(api, upstream):
+    upstream.routes[("GET", "/repos/me/repo/pulls")] = httpx.Response(
+        200,
+        json=[
+            {
+                "number": 42,
+                "title": "Add caching",
+                "state": "open",
+                "draft": False,
+                "user": {"login": "alice"},
+                "head": {"ref": "feat/cache"},
+                "base": {"ref": "main"},
+                "labels": [{"name": "enhancement"}],
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+                "merged_at": None,
+                "html_url": "https://github.com/me/repo/pull/42",
+            }
+        ],
+    )
+    response = api.get(
+        "/me/repo/pulls",
+        params={"state": "all", "sort": "updated", "direction": "desc", "per_page": 10, "page": 2},
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["page"] == 2 and data["count"] == 1 and data["has_more"] is False
+    assert data["pulls"][0]["number"] == 42
+    assert data["pulls"][0]["head"] == "feat/cache"
+    assert data["pulls"][0]["labels"] == ["enhancement"]
+    sent = upstream.requests[0][0]
+    assert dict(sent.url.params) == {
+        "state": "all",
+        "sort": "updated",
+        "direction": "desc",
+        "per_page": "10",
+        "page": "2",
+    }
+
+
+def test_get_pull_with_optional_files_and_comments(api, upstream):
+    upstream.routes[("GET", "/repos/me/repo/pulls/42")] = httpx.Response(
+        200,
+        json={
+            "number": 42,
+            "title": "Add caching",
+            "state": "open",
+            "body": "PR description",
+            "merged": False,
+            "mergeable": True,
+            "commits": 2,
+            "additions": 10,
+            "deletions": 2,
+            "changed_files": 1,
+            "comments": 1,
+            "review_comments": 1,
+            "user": {"login": "alice"},
+            "head": {"ref": "feat/cache", "sha": "aaa"},
+            "base": {"ref": "main", "sha": "bbb"},
+        },
+    )
+    upstream.routes[("GET", "/repos/me/repo/pulls/42/files")] = httpx.Response(
+        200,
+        json=[{"filename": "app.py", "status": "modified", "additions": 10, "deletions": 2, "patch": "@@ -1 +1 @@"}],
+    )
+    upstream.routes[("GET", "/repos/me/repo/issues/42/comments")] = httpx.Response(
+        200,
+        json=[{"id": 1, "user": {"login": "bob"}, "body": "LGTM", "created_at": "2026-01-02T00:00:00Z"}],
+    )
+    upstream.routes[("GET", "/repos/me/repo/pulls/42/comments")] = httpx.Response(
+        200,
+        json=[
+            {
+                "id": 2,
+                "user": {"login": "bob"},
+                "body": "Nit",
+                "path": "app.py",
+                "line": 12,
+                "created_at": "2026-01-02T00:01:00Z",
+            }
+        ],
+    )
+
+    basic_pr = api.get("/me/repo/pulls/42").json()["data"]
+    assert basic_pr["body"] == "PR description"
+    assert "files" not in basic_pr and "comments" not in basic_pr
+    assert len(upstream.requests) == 1
+
+    full_pr = api.get("/me/repo/pulls/42", params={"include_files": True, "include_comments": True}).json()["data"]
+    assert full_pr["files"][0]["path"] == "app.py"
+    assert full_pr["comments"][0]["body"] == "LGTM"
+    assert full_pr["review_comments"][0]["path"] == "app.py"
+    assert full_pr["review_comments"][0]["line"] == 12
+
+
+def test_list_issues_excludes_prs_by_default(api, upstream):
+    upstream.routes[("GET", "/repos/me/repo/issues")] = httpx.Response(
+        200,
+        json=[
+            {"number": 1, "title": "Bug", "state": "open", "user": {"login": "alice"}, "labels": [{"name": "bug"}]},
+            {
+                "number": 2,
+                "title": "PR disguised as issue",
+                "state": "open",
+                "user": {"login": "bob"},
+                "pull_request": {"url": "https://api.test/repos/me/repo/pulls/2"},
+            },
+        ],
+    )
+    without_prs = api.get("/me/repo/issues", params={"labels": "bug"}).json()["data"]
+    assert [item["number"] for item in without_prs["issues"]] == [1]
+    assert upstream.requests[0][0].url.params["labels"] == "bug"
+
+    with_prs = api.get("/me/repo/issues", params={"include_prs": True}).json()["data"]
+    assert [item["number"] for item in with_prs["issues"]] == [1, 2]
+    assert with_prs["issues"][1]["is_pull_request"] is True
+
+
+def test_get_issue_includes_comments_by_default(api, upstream):
+    upstream.routes[("GET", "/repos/me/repo/issues/5")] = httpx.Response(
+        200,
+        json={"number": 5, "title": "Crash", "state": "open", "body": "Traceback...", "comments": 1},
+    )
+    upstream.routes[("GET", "/repos/me/repo/issues/5/comments")] = httpx.Response(
+        200,
+        json=[{"id": 10, "user": {"login": "carol"}, "body": "Confirmed"}],
+    )
+
+    with_comments = api.get("/me/repo/issues/5").json()["data"]
+    assert with_comments["body"] == "Traceback..."
+    assert with_comments["comments"][0]["body"] == "Confirmed"
+    assert len(upstream.requests) == 2
+
+    without_comments = api.get("/me/repo/issues/5", params={"include_comments": False}).json()["data"]
+    assert "comments" not in without_comments
+    assert len(upstream.requests) == 3
+
+
+def test_search_scopes_to_repo_and_blocks_scope_override(api, upstream):
+    upstream.routes[("GET", "/search/code")] = httpx.Response(
+        200,
+        json={
+            "total_count": 1,
+            "incomplete_results": False,
+            "items": [{"name": "main.py", "path": "app/main.py", "sha": "abc", "html_url": "https://github.com/x"}],
+        },
+    )
+    upstream.routes[("GET", "/search/issues")] = httpx.Response(
+        200,
+        json={"total_count": 1, "items": [{"number": 9, "title": "Fix bug", "state": "open"}]},
+    )
+    upstream.routes[("GET", "/search/commits")] = httpx.Response(
+        200,
+        json={
+            "total_count": 1,
+            "items": [
+                {
+                    "sha": "def123",
+                    "commit": {"message": "Init\n", "author": {"name": "Dev", "date": "2026-01-01T00:00:00Z"}},
+                }
+            ],
+        },
+    )
+
+    code = api.get("/me/repo/search", params={"q": "FastAPI"}).json()["data"]
+    assert code["type"] == "code" and code["items"][0]["path"] == "app/main.py"
+    assert upstream.requests[0][0].url.params["q"] == "FastAPI repo:me/repo"
+
+    issues = api.get("/me/repo/search", params={"q": "bug", "type": "issues"}).json()["data"]
+    assert issues["items"][0]["number"] == 9
+    assert upstream.requests[1][0].url.params["q"] == "bug repo:me/repo"
+
+    commits_res = api.get("/me/repo/search", params={"q": "Init", "type": "commits"}).json()["data"]
+    assert commits_res["items"][0]["sha"] == "def123"
+    assert upstream.requests[2][0].url.params["q"] == "Init repo:me/repo"
+
+    # Attempting to escape the repo scope is rejected before hitting upstream.
+    before = len(upstream.requests)
+    for bad_q in ("secret repo:other/private", "org:other foo", "-user:someone bar"):
+        assert api.get("/me/repo/search", params={"q": bad_q}).status_code == 422
+    assert len(upstream.requests) == before
+
+
+def test_list_action_runs_filters_and_validates_branch(api, upstream):
+    upstream.routes[("GET", "/repos/me/repo/actions/runs")] = httpx.Response(
+        200,
+        json={
+            "total_count": 1,
+            "workflow_runs": [
+                {
+                    "id": 999,
+                    "name": "CI",
+                    "workflow_id": 12,
+                    "run_number": 55,
+                    "event": "push",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_branch": "main",
+                    "head_sha": "abc123",
+                    "actor": {"login": "alice"},
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:02:00Z",
+                    "html_url": "https://github.com/me/repo/actions/runs/999",
+                }
+            ],
+        },
+    )
+    response = api.get(
+        "/me/repo/actions/runs",
+        params={"status": "completed", "branch": "main", "per_page": 5, "page": 1},
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["total_count"] == 1 and data["runs"][0]["conclusion"] == "success"
+    assert dict(upstream.requests[0][0].url.params) == {
+        "per_page": "5",
+        "page": "1",
+        "status": "completed",
+        "branch": "main",
+    }
+
+    assert api.get("/me/repo/actions/runs", params={"branch": "../evil"}).status_code == 422
+    assert len(upstream.requests) == 1
+
+
+def test_private_repo_without_access_returns_404_on_new_endpoints(api, upstream):
+    response = api.get("/other/secret/pulls")
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "not_found"

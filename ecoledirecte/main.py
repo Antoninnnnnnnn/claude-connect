@@ -2,6 +2,8 @@ import asyncio
 import base64
 import logging
 import math
+import mimetypes
+import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import date as Date
@@ -11,6 +13,7 @@ from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
 from config import Settings, get_settings
+from ed_client import ResponseTTLCache
 from ed_session import (
     AccountUnavailable,
     CredentialsMissing,
@@ -23,7 +26,7 @@ from ed_session import (
 )
 from fastapi import Body, Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
 from grade_data import format_grades
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -31,6 +34,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 logger = logging.getLogger(__name__)
 settings = get_settings()
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+response_cache = ResponseTTLCache()
 
 
 @asynccontextmanager
@@ -42,9 +46,11 @@ async def lifespan(_: FastAPI):
         logger.warning(
             "ED_USERNAME / ED_PASSWORD are not set; every data endpoint will fail"
         )
+    response_cache.clear()
     try:
         yield
     finally:
+        response_cache.clear()
         await session_manager.close()
 
 
@@ -277,6 +283,52 @@ def html_to_text(value: str) -> str:
     return "\n".join(line for line in lines if line).strip()
 
 
+async def _cached_fetch(
+    endpoint: str,
+    params: dict[str, Any],
+    *,
+    fresh: bool,
+    loader,
+    should_cache=None,
+) -> dict[str, Any]:
+    ttl = settings.cache_ttl
+    key = response_cache.make_key(endpoint, params)
+    if not fresh:
+        hit, cached = response_cache.get(key, ttl=ttl)
+        if hit:
+            return cached
+    result = await loader()
+    if should_cache is None or should_cache(result):
+        response_cache.set(key, result, ttl=ttl)
+    return result
+
+
+def format_attachments(
+    raw_files: Any, *, default_type: str | None = None
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_files, list):
+        return []
+    attachments: list[dict[str, Any]] = []
+    for entry in raw_files:
+        if not isinstance(entry, dict):
+            continue
+        item: dict[str, Any] = {
+            "id": entry.get("id"),
+            "name": entry.get("libelle") or entry.get("name") or entry.get("nom") or None,
+            "type": entry.get("type") or default_type,
+        }
+        size = entry.get("taille") if entry.get("taille") is not None else entry.get("size")
+        if size is not None:
+            item["size"] = size
+        attachments.append(item)
+    return attachments
+
+
+def _safe_filename(name: str | None, fallback: str) -> str:
+    cleaned = re.sub(r'[\r\n"/\\]+', "_", (name or "").strip())
+    return cleaned or fallback
+
+
 @app.get("/", dependencies=[Depends(reject_unknown_query_parameters)])
 async def root() -> dict[str, Any]:
     return {"ok": True, "message": "Ecole Directe API is running."}
@@ -285,7 +337,13 @@ async def root() -> dict[str, Any]:
 @app.get("/health", dependencies=[Depends(reject_unknown_query_parameters)])
 async def health() -> dict[str, Any]:
     """Unauthenticated liveness probe: no session detail, it is reachable publicly."""
-    return {"ok": True, "data": {"status": "up"}}
+    return {
+        "ok": True,
+        "data": {
+            "status": "up",
+            "cache": response_cache.stats(ttl=settings.cache_ttl),
+        },
+    }
 
 
 @app.get("/status", dependencies=protected_dependencies)
@@ -326,6 +384,9 @@ async def get_schedule(
     compact: Annotated[
         bool, Query(description="Omit display metadata and homework flags")
     ] = False,
+    fresh: Annotated[
+        bool, Query(description="Bypass the short-lived response cache")
+    ] = False,
 ) -> dict[str, Any]:
     """Récupère l'emploi du temps. Dates au format YYYY-MM-DD."""
     start_date = start_date or datetime.now(ZoneInfo("Europe/Paris")).date()
@@ -335,48 +396,63 @@ async def get_schedule(
             status_code=422,
             detail="end_date must be on or after start_date, within 31 days",
         )
-    raw_data = await call_ed(
-        "get_lessons", date_debut=start_date.isoformat(), date_fin=end_date.isoformat()
-    )
 
-    lessons = []
-    for lesson in objects(payload_data(raw_data, list)):
-        # On a COURS the label lives in "matiere"; on an EVENEMENT (outing, meeting,
-        # exam slot) it only lives in "text", so fall back before deciding it is empty.
-        subject = (lesson.get("matiere") or lesson.get("text") or "").strip()
-        if not subject:
-            continue
-        lessons.append(
-            {
-                # Per-occurrence id, stable across calls: use it as the upsert key
-                # when syncing to an external calendar so re-runs don't duplicate.
-                "id": lesson.get("id"),
-                "start": lesson.get("start_date"),
-                "end": lesson.get("end_date"),
-                "subject": subject,
-                "subject_code": lesson.get("codeMatiere") or None,
-                "type": lesson.get("typeCours"),
-                "prof": lesson.get("prof"),
-                "room": lesson.get("salle"),
-                # Empty when the whole class attends, set for half-class / option groups.
-                "group": lesson.get("groupeCode") or None,
-                "color": lesson.get("color") or None,
-                "has_homework": lesson.get("devoirAFaire", False),
-                "has_content": lesson.get("contenuDeSeance", False),
-                "is_cancelled": lesson.get("isAnnule", False),
-                "is_modified": lesson.get("isModifie", False),
-                # Scheduled DS slots need not appear in the homework index.
-                "is_test": lesson.get("codeMatiere") == "DS",
-            }
+    async def load() -> dict[str, Any]:
+        raw_data = await call_ed(
+            "get_lessons",
+            date_debut=start_date.isoformat(),
+            date_fin=end_date.isoformat(),
         )
-    lessons.sort(key=lambda item: (item["start"] or "", item["end"] or ""))
-    if compact:
-        omitted = {"color", "subject_code", "has_homework", "has_content"}
-        lessons = [
-            {key: value for key, value in lesson.items() if key not in omitted}
-            for lesson in lessons
-        ]
-    return {"ok": True, "data": lessons}
+
+        lessons = []
+        for lesson in objects(payload_data(raw_data, list)):
+            # On a COURS the label lives in "matiere"; on an EVENEMENT (outing, meeting,
+            # exam slot) it only lives in "text", so fall back before deciding it is empty.
+            subject = (lesson.get("matiere") or lesson.get("text") or "").strip()
+            if not subject:
+                continue
+            lessons.append(
+                {
+                    # Per-occurrence id, stable across calls: use it as the upsert key
+                    # when syncing to an external calendar so re-runs don't duplicate.
+                    "id": lesson.get("id"),
+                    "start": lesson.get("start_date"),
+                    "end": lesson.get("end_date"),
+                    "subject": subject,
+                    "subject_code": lesson.get("codeMatiere") or None,
+                    "type": lesson.get("typeCours"),
+                    "prof": lesson.get("prof"),
+                    "room": lesson.get("salle"),
+                    # Empty when the whole class attends, set for half-class / option groups.
+                    "group": lesson.get("groupeCode") or None,
+                    "color": lesson.get("color") or None,
+                    "has_homework": lesson.get("devoirAFaire", False),
+                    "has_content": lesson.get("contenuDeSeance", False),
+                    "is_cancelled": lesson.get("isAnnule", False),
+                    "is_modified": lesson.get("isModifie", False),
+                    # Scheduled DS slots need not appear in the homework index.
+                    "is_test": lesson.get("codeMatiere") == "DS",
+                }
+            )
+        lessons.sort(key=lambda item: (item["start"] or "", item["end"] or ""))
+        if compact:
+            omitted = {"color", "subject_code", "has_homework", "has_content"}
+            lessons = [
+                {key: value for key, value in lesson.items() if key not in omitted}
+                for lesson in lessons
+            ]
+        return {"ok": True, "data": lessons}
+
+    return await _cached_fetch(
+        "/schedule",
+        {
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "compact": compact,
+        },
+        fresh=fresh,
+        loader=load,
+    )
 
 
 @app.get("/homework", dependencies=protected_dependencies)
@@ -387,49 +463,66 @@ async def get_homework(
     date: Annotated[
         Date | None, Query(description="Retrieve one day, including past dates")
     ] = None,
+    fresh: Annotated[
+        bool, Query(description="Bypass the short-lived response cache")
+    ] = False,
 ) -> dict[str, Any]:
     """Récupère les devoirs, avec le texte de chaque devoir."""
-    if date is not None:
-        return await homework_for_date(date.isoformat(), with_content=with_content)
-    payload = await call_ed("get_homeworks")
+    async def load() -> dict[str, Any]:
+        if date is not None:
+            return await homework_for_date(date.isoformat(), with_content=with_content)
+        payload = await call_ed("get_homeworks")
 
-    index = payload_data(payload, dict)
-    # The index only flags that an assignment exists ("aFaire": true); the text lives
-    # in the per-day endpoint, so fetch each day and key the results by idDevoir.
-    contents: dict[int, dict[str, Any]] = {}
-    if with_content and index:
-        contents, failed_dates = await fetch_homework_contents(sorted(index))
-    else:
-        failed_dates = []
+        index = payload_data(payload, dict)
+        # The index only flags that an assignment exists ("aFaire": true); the text lives
+        # in the per-day endpoint, so fetch each day and key the results by idDevoir.
+        contents: dict[int, dict[str, Any]] = {}
+        if with_content and index:
+            contents, failed_dates = await fetch_homework_contents(sorted(index))
+        else:
+            failed_dates = []
 
-    homework: dict[str, Any] = {}
-    for homework_date, entries in sorted(index.items()):
-        day: list[dict[str, Any]] = []
-        for entry in objects(entries):
-            detail = contents.get(entry.get("idDevoir")) or {}
-            item: dict[str, Any] = {
-                "id": entry.get("idDevoir"),
-                "subject": entry.get("matiere"),
-                "subject_code": entry.get("codeMatiere") or None,
-                "done": bool(entry.get("effectue", False)),
-                # EcoleDirecte's flag for "this one is a graded test", not just homework.
-                "is_test": bool(entry.get("interrogation", False)),
-                "given_on": entry.get("donneLe"),
-            }
-            if detail.get("prof"):
-                item["prof"] = detail["prof"]
-            if detail.get("content"):
-                item["content"] = detail["content"]
-            day.append(item)
-        if day:
-            homework[homework_date] = day
+        homework: dict[str, Any] = {}
+        for homework_date, entries in sorted(index.items()):
+            day: list[dict[str, Any]] = []
+            for entry in objects(entries):
+                detail = contents.get(entry.get("idDevoir")) or {}
+                item: dict[str, Any] = {
+                    "id": entry.get("idDevoir"),
+                    "subject": entry.get("matiere"),
+                    "subject_code": entry.get("codeMatiere") or None,
+                    "done": bool(entry.get("effectue", False)),
+                    # EcoleDirecte's flag for "this one is a graded test", not just homework.
+                    "is_test": bool(entry.get("interrogation", False)),
+                    "given_on": entry.get("donneLe"),
+                }
+                if detail.get("prof"):
+                    item["prof"] = detail["prof"]
+                if detail.get("content"):
+                    item["content"] = detail["content"]
+                attachments = detail.get("attachments") or format_attachments(
+                    entry.get("documents"), default_type="FICHIER_CDT"
+                )
+                if attachments:
+                    item["attachments"] = attachments
+                day.append(item)
+            if day:
+                homework[homework_date] = day
 
-    result = {"ok": True, "data": homework}
-    if failed_dates:
-        result["warnings"] = [
-            {"code": "HOMEWORK_CONTENT_UNAVAILABLE", "dates": failed_dates}
-        ]
-    return result
+        result = {"ok": True, "data": homework}
+        if failed_dates:
+            result["warnings"] = [
+                {"code": "HOMEWORK_CONTENT_UNAVAILABLE", "dates": failed_dates}
+            ]
+        return result
+
+    return await _cached_fetch(
+        "/homework",
+        {"with_content": with_content, "date": date.isoformat() if date else None},
+        fresh=fresh,
+        loader=load,
+        should_cache=lambda res: not res.get("warnings"),
+    )
 
 
 async def homework_for_date(date: str, *, with_content: bool) -> dict:
@@ -439,7 +532,7 @@ async def homework_for_date(date: str, *, with_content: bool) -> dict:
         to_do = subject.get("aFaire")
         if not isinstance(to_do, dict) or to_do.get("idDevoir") is None:
             continue
-        item = {
+        item: dict[str, Any] = {
             "id": to_do["idDevoir"],
             "subject": subject.get("matiere"),
             "subject_code": subject.get("codeMatiere") or None,
@@ -453,6 +546,11 @@ async def homework_for_date(date: str, *, with_content: bool) -> dict:
             content = decode_content(to_do.get("contenu"))
             if content:
                 item["content"] = content
+        attachments = format_attachments(
+            to_do.get("documents"), default_type="FICHIER_CDT"
+        )
+        if attachments:
+            item["attachments"] = attachments
         entries.append(item)
     return {"ok": True, "data": {date: entries} if entries else {}}
 
@@ -490,6 +588,9 @@ async def fetch_homework_contents(
             found[to_do["idDevoir"]] = {
                 "content": decode_content(to_do.get("contenu")),
                 "prof": subject.get("nomProf"),
+                "attachments": format_attachments(
+                    to_do.get("documents"), default_type="FICHIER_CDT"
+                ),
             }
         merged.update(found)
         completed_dates.add(date)
@@ -512,42 +613,67 @@ async def fetch_homework_contents(
 @app.get("/grades", dependencies=protected_dependencies)
 async def get_grades(
     annee_scolaire: Annotated[str | None, Query(pattern=r"^\d{4}-\d{4}$")] = None,
+    fresh: Annotated[
+        bool, Query(description="Bypass the short-lived response cache")
+    ] = False,
 ) -> dict[str, Any]:
     """Récupère les notes. Sans année, utilise l'année scolaire en cours."""
     annee_scolaire = annee_scolaire or current_school_year()
     validate_school_year(annee_scolaire)
-    raw_data = await call_ed("get_grades_evaluations", annee_scolaire=annee_scolaire)
 
-    data = payload_data(raw_data, dict)
-    try:
-        return {"ok": True, "data": format_grades(data, annee_scolaire)}
-    except (ValueError, TypeError):
-        raise HTTPException(
-            status_code=502, detail="EcoleDirecte returned an unexpected grades format"
-        ) from None
+    async def load() -> dict[str, Any]:
+        raw_data = await call_ed(
+            "get_grades_evaluations", annee_scolaire=annee_scolaire
+        )
+        data = payload_data(raw_data, dict)
+        try:
+            return {"ok": True, "data": format_grades(data, annee_scolaire)}
+        except (ValueError, TypeError):
+            raise HTTPException(
+                status_code=502,
+                detail="EcoleDirecte returned an unexpected grades format",
+            ) from None
+
+    return await _cached_fetch(
+        "/grades",
+        {"annee_scolaire": annee_scolaire},
+        fresh=fresh,
+        loader=load,
+    )
 
 
 @app.get("/messages", dependencies=protected_dependencies)
 async def get_messages(
     annee_scolaire: Annotated[str | None, Query(pattern=r"^\d{4}-\d{4}$")] = None,
+    fresh: Annotated[
+        bool, Query(description="Bypass the short-lived response cache")
+    ] = False,
 ) -> dict[str, Any]:
     """Récupère la messagerie (messages reçus)."""
     annee_scolaire = annee_scolaire or current_school_year()
     validate_school_year(annee_scolaire)
-    raw_data = await call_ed(
-        "get_messages", family_id=None, annee_scolaire=annee_scolaire
-    )
 
-    data = payload_data(raw_data, dict)
-    mailboxes = data.get("messages") or {}
-    if not isinstance(mailboxes, dict):
-        raise HTTPException(
-            status_code=502,
-            detail="EcoleDirecte returned an unexpected messages format",
+    async def load() -> dict[str, Any]:
+        raw_data = await call_ed(
+            "get_messages", family_id=None, annee_scolaire=annee_scolaire
         )
-    received = objects(mailboxes.get("received"))
-    messages = [message_summary(message) for message in received]
-    return {"ok": True, "data": messages}
+        data = payload_data(raw_data, dict)
+        mailboxes = data.get("messages") or {}
+        if not isinstance(mailboxes, dict):
+            raise HTTPException(
+                status_code=502,
+                detail="EcoleDirecte returned an unexpected messages format",
+            )
+        received = objects(mailboxes.get("received"))
+        messages = [message_summary(message) for message in received]
+        return {"ok": True, "data": messages}
+
+    return await _cached_fetch(
+        "/messages",
+        {"annee_scolaire": annee_scolaire},
+        fresh=fresh,
+        loader=load,
+    )
 
 
 def message_summary(message: dict) -> dict:
@@ -570,28 +696,262 @@ def message_summary(message: dict) -> dict:
 async def get_message(
     message_id: Annotated[int, Path(gt=0)],
     annee_scolaire: Annotated[str | None, Query(pattern=r"^\d{4}-\d{4}$")] = None,
+    fresh: Annotated[
+        bool, Query(description="Bypass the short-lived response cache")
+    ] = False,
 ) -> dict[str, Any]:
     """Open a received message. EcoleDirecte may mark it as read."""
     year = annee_scolaire or current_school_year()
     validate_school_year(year)
-    payload = await call_ed("get_message", message_id=message_id, annee_scolaire=year)
-    data = payload_data(payload, dict)
-    if not data:
-        raise HTTPException(status_code=404, detail="Message not found")
-    if "id" not in data or "content" not in data:
-        raise HTTPException(
-            status_code=502, detail="EcoleDirecte returned an incomplete message"
+
+    async def load() -> dict[str, Any]:
+        payload = await call_ed(
+            "get_message", message_id=message_id, annee_scolaire=year
         )
-    if data.get("id") not in (None, message_id, str(message_id)):
+        data = payload_data(payload, dict)
+        if not data:
+            raise HTTPException(status_code=404, detail="Message not found")
+        if "id" not in data or "content" not in data:
+            raise HTTPException(
+                status_code=502, detail="EcoleDirecte returned an incomplete message"
+            )
+        if data.get("id") not in (None, message_id, str(message_id)):
+            raise HTTPException(
+                status_code=502, detail="EcoleDirecte returned an unexpected message"
+            )
+        return {
+            "ok": True,
+            "data": {
+                **message_summary(data),
+                "id": message_id,
+                "content": decode_content(data.get("content")),
+                "attachments": format_attachments(
+                    data.get("files"), default_type="PIECE_JOINTE"
+                ),
+            },
+        }
+
+    return await _cached_fetch(
+        "/messages/{message_id}",
+        {"message_id": message_id, "annee_scolaire": year},
+        fresh=fresh,
+        loader=load,
+    )
+
+
+@app.get(
+    "/messages/{message_id}/attachments/{attachment_id}",
+    dependencies=protected_dependencies,
+)
+async def download_message_attachment(
+    message_id: Annotated[int, Path(gt=0)],
+    attachment_id: Annotated[str, Path(min_length=1, max_length=128)],
+    annee_scolaire: Annotated[str | None, Query(pattern=r"^\d{4}-\d{4}$")] = None,
+    fresh: Annotated[
+        bool, Query(description="Bypass the short-lived response cache")
+    ] = False,
+) -> Response:
+    """Download one attachment belonging to a received message."""
+    year = annee_scolaire or current_school_year()
+    validate_school_year(year)
+    message_response = await get_message(
+        message_id=message_id, annee_scolaire=year, fresh=fresh
+    )
+    attachments = message_response["data"].get("attachments") or []
+    attachment = next(
+        (item for item in attachments if str(item.get("id")) == str(attachment_id)),
+        None,
+    )
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    payload = await call_ed(
+        "download_file",
+        file_id=attachment["id"],
+        file_type=attachment.get("type") or "PIECE_JOINTE",
+    )
+    if payload.get("code") == 404 or payload.get("data") is None:
+        raise HTTPException(status_code=404, detail="Attachment not found upstream")
+    file_data = payload.get("data")
+    if not isinstance(file_data, dict) or not isinstance(
+        file_data.get("content"), (bytes, bytearray)
+    ):
         raise HTTPException(
-            status_code=502, detail="EcoleDirecte returned an unexpected message"
+            status_code=502,
+            detail="EcoleDirecte returned an unexpected attachment response",
         )
+
+    filename = _safe_filename(attachment.get("name"), f"attachment-{attachment_id}")
+    media_type = (file_data.get("content_type") or "").split(";", 1)[0].strip()
+    if not media_type or media_type == "application/octet-stream":
+        guessed, _ = mimetypes.guess_type(filename)
+        media_type = guessed or "application/octet-stream"
+    return Response(
+        content=bytes(file_data["content"]),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+def _select_latest_period(periods: list[dict[str, Any]], today: Date) -> dict[str, Any] | None:
+    if not periods:
+        return None
+    non_annual = [p for p in periods if p.get("is_annual") is not True]
+    candidates = non_annual or periods
+    started = []
+    for period in candidates:
+        start_str = period.get("start_date")
+        try:
+            start = Date.fromisoformat(start_str) if start_str else None
+        except ValueError:
+            start = None
+        if start is None or start <= today:
+            started.append(period)
+    return started[-1] if started else candidates[-1]
+
+
+def _http_error_message(exc: HTTPException) -> str:
+    if isinstance(exc.detail, dict):
+        return str(exc.detail.get("error") or exc.detail.get("message") or exc.detail)
+    return str(exc.detail)
+
+
+@app.get("/summary", dependencies=protected_dependencies)
+async def get_summary(
+    days: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=14,
+            description="Number of upcoming days of homework to include",
+        ),
+    ] = 7,
+    fresh: Annotated[
+        bool, Query(description="Bypass the short-lived response cache")
+    ] = False,
+) -> dict[str, Any]:
+    """Briefing du jour/semaine: schedule (today/tomorrow), upcoming homework, recent grades, unread messages."""
+    today = datetime.now(ZoneInfo("Europe/Paris")).date()
+    tomorrow = today + timedelta(days=1)
+    horizon = today + timedelta(days=days)
+    year = current_school_year()
+    errors: dict[str, str] = {}
+
+    async def run_section(name: str, coro):
+        try:
+            return await coro
+        except HTTPException as exc:
+            if (
+                exc.status_code == 401
+                and isinstance(exc.detail, dict)
+                and exc.detail.get("error") == "MFA_REQUIRED"
+            ):
+                raise
+            errors[name] = _http_error_message(exc)
+            return None
+
+    schedule_section: dict[str, Any] | None = None
+    schedule_resp = await run_section(
+        "schedule",
+        get_schedule(start_date=today, end_date=tomorrow, compact=False, fresh=fresh),
+    )
+    if schedule_resp is not None:
+        lessons = schedule_resp["data"]
+        today_str = today.isoformat()
+        tomorrow_str = tomorrow.isoformat()
+        schedule_section = {
+            "today": {
+                "date": today_str,
+                "lessons": [
+                    item
+                    for item in lessons
+                    if str(item.get("start") or "").startswith(today_str)
+                ],
+            },
+            "tomorrow": {
+                "date": tomorrow_str,
+                "lessons": [
+                    item
+                    for item in lessons
+                    if str(item.get("start") or "").startswith(tomorrow_str)
+                ],
+            },
+        }
+
+    homework_section: dict[str, Any] | None = None
+    homework_resp = await run_section(
+        "homework",
+        get_homework(with_content=True, date=None, fresh=fresh),
+    )
+    if homework_resp is not None:
+        today_str = today.isoformat()
+        horizon_str = horizon.isoformat()
+        filtered: dict[str, list[dict[str, Any]]] = {}
+        total_count = 0
+        pending_count = 0
+        for hw_date, items in sorted(homework_resp["data"].items()):
+            if today_str <= hw_date <= horizon_str:
+                filtered[hw_date] = items
+                total_count += len(items)
+                pending_count += sum(1 for item in items if not item.get("done"))
+        homework_section = {
+            "days": days,
+            "from": today_str,
+            "to": horizon_str,
+            "count": total_count,
+            "pending_count": pending_count,
+            "items_by_date": filtered,
+        }
+        if homework_resp.get("warnings"):
+            homework_section["warnings"] = homework_resp["warnings"]
+
+    grades_section: dict[str, Any] | None = None
+    grades_resp = await run_section(
+        "grades",
+        get_grades(annee_scolaire=year, fresh=fresh),
+    )
+    if grades_resp is not None:
+        grades_data = grades_resp["data"]
+        notes = list(grades_data.get("notes") or [])
+        notes.sort(
+            key=lambda item: (str(item.get("date") or ""), str(item.get("id") or "")),
+            reverse=True,
+        )
+        grades_section = {
+            "annee_scolaire": grades_data.get("annee_scolaire"),
+            "recent": notes[:10],
+            "latest_period": _select_latest_period(
+                grades_data.get("periodes") or [], today
+            ),
+        }
+
+    messages_section: dict[str, Any] | None = None
+    messages_resp = await run_section(
+        "messages",
+        get_messages(annee_scolaire=year, fresh=fresh),
+    )
+    if messages_resp is not None:
+        all_messages = messages_resp["data"]
+        unread = [item for item in all_messages if not item.get("read")]
+        messages_section = {
+            "total_count": len(all_messages),
+            "unread_count": len(unread),
+            "unread_preview": unread[:5],
+        }
+
     return {
         "ok": True,
         "data": {
-            **message_summary(data),
-            "id": message_id,
-            "content": decode_content(data.get("content")),
+            "date": today.isoformat(),
+            "days": days,
+            "schedule": schedule_section,
+            "homework": homework_section,
+            "grades": grades_section,
+            "messages": messages_section,
+            "errors": errors,
         },
     }
 

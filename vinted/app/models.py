@@ -40,6 +40,11 @@ class SearchQuery(SearchFilters):
         default=False,
         description="Ignore le cache local de 120 s et force une page neuve via une variante neutre de l'URL. À réserver aux vrais besoins.",
     )
+    fields: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Champs à garder par annonce, séparés par des virgules (id toujours gardé). Ex. title,price,url.",
+    )
     raw: bool = False
 
 
@@ -47,6 +52,11 @@ class StatsQuery(SearchFilters):
     per_page: SearchLimit = 96
     pages: int = Field(default=1, ge=1, le=3, description="Nombre maximal de pages à réunir, de 1 à 3, avec dédoublonnage par ID.")
     include_comparables: bool = False
+    domains: str | None = Field(
+        default=None,
+        max_length=120,
+        description="Comparaison multi-pays : domaines Vinted séparés par des virgules (max 5), ex. fr,de,it,es.",
+    )
 
 
 class ItemOptions(BaseModel):
@@ -63,6 +73,20 @@ class ItemUrlQuery(ItemOptions):
 class ItemIdQuery(ItemOptions):
     domain: str | None = Field(default=None, max_length=40)
     raw: bool = False
+
+
+class ItemsQuery(ItemOptions):
+    ids: str = Field(
+        min_length=1,
+        max_length=4000,
+        description="Jusqu'à 20 identifiants numériques ou liens HTTPS d'annonces Vinted, séparés par des virgules.",
+    )
+    domain: str | None = Field(default=None, max_length=40, description="Marché pour les identifiants numériques : fr, de, it, es. France par défaut.")
+    fields: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Champs à garder par annonce, séparés par des virgules (id toujours gardé). Ex. title,price,final_price.",
+    )
 
 
 class BrandsQuery(BaseModel):
@@ -168,6 +192,17 @@ class SearchResult(BaseModel):
     raw: dict[str, Any] | None = Field(default=None)
 
 
+class DomainPriceStats(BaseModel):
+    count: int
+    min: float | None = None
+    p25: float | None = None
+    median: float | None = None
+    p75: float | None = None
+    max: float | None = None
+    currency: str | None = None
+    error: str | None = None
+
+
 class PriceStats(BaseModel):
     count: int
     min: float | None = None
@@ -186,6 +221,7 @@ class PriceStats(BaseModel):
     comparables: list[SearchResult] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     resolved_filters: dict[str, str] | None = None
+    by_domain: dict[str, DomainPriceStats] | None = None
 
 
 class Pagination(BaseModel):
@@ -212,3 +248,16 @@ class ItemData(BaseModel):
     details_available: bool
     observed_at: str
     raw: dict[str, Any] | None = None
+
+
+class ItemError(BaseModel):
+    code: str
+    error: str
+
+
+class ItemsData(BaseModel):
+    items: list[SearchResult]
+    errors: dict[str, ItemError] = Field(default_factory=dict)
+    count: int
+    source: str = "item_page"
+    observed_at: str

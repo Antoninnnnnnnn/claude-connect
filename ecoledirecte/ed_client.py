@@ -1,9 +1,91 @@
 """Adapt the upstream client without letting it retry authentication on its own."""
 
+import copy
 import json
+import threading
+import time
+from collections import OrderedDict
 from inspect import unwrap
+from typing import Any
 
 from ecoledirecte_api.client import EDClient as UpstreamClient
+
+
+class ResponseTTLCache:
+    """Thread-safe in-memory TTL cache for formatted endpoint responses."""
+
+    def __init__(self, *, max_entries: int = 256, clock=time.monotonic):
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._max_entries = max(1, max_entries)
+        self._store: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        self._hits = 0
+
+    @staticmethod
+    def make_key(endpoint: str, params: dict[str, Any] | None = None) -> tuple:
+        normalized = tuple(
+            sorted(
+                (
+                    str(k),
+                    None
+                    if v is None
+                    else v.isoformat()
+                    if hasattr(v, "isoformat")
+                    else v,
+                )
+                for k, v in (params or {}).items()
+            )
+        )
+        return (endpoint, normalized)
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [
+            key for key, (expires_at, _) in self._store.items() if expires_at <= now
+        ]
+        for key in expired:
+            del self._store[key]
+
+    def get(self, key: Any, *, ttl: float) -> tuple[bool, Any]:
+        if ttl <= 0:
+            return False, None
+        now = self._clock()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return False, None
+            expires_at, value = entry
+            if expires_at <= now:
+                del self._store[key]
+                return False, None
+            self._store.move_to_end(key)
+            self._hits += 1
+            return True, copy.deepcopy(value)
+
+    def set(self, key: Any, value: Any, *, ttl: float) -> None:
+        if ttl <= 0:
+            return
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            self._store[key] = (now + ttl, copy.deepcopy(value))
+            self._store.move_to_end(key)
+            while len(self._store) > self._max_entries:
+                self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self._hits = 0
+
+    def stats(self, *, ttl: float) -> dict[str, Any]:
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            return {
+                "entries": len(self._store),
+                "hits": self._hits,
+                "ttl_s": ttl,
+            }
 
 
 class UpstreamError(RuntimeError):
@@ -44,6 +126,59 @@ class EDClient(UpstreamClient):
         ) as response:
             await self.check_response(response, "/messages/detail")
             return await response.json(content_type=None)
+
+    async def download_file(
+        self, eleve_id: str, file_id: str | int, file_type: str = "PIECE_JOINTE"
+    ) -> dict:
+        """Download an attachment via telechargement.awp."""
+        async with self._require_session().post(
+            f"{self.server_endpoint}/telechargement.awp",
+            params={
+                "verbe": "get",
+                "v": self.api_version,
+                "fichierId": str(file_id),
+                "leTypeDeFichier": file_type,
+            },
+            data={"data": json.dumps({"forceDownload": 0, "idEtab": 0})},
+        ) as response:
+            headers = getattr(response, "headers", None) or {}
+            content_type = str(headers.get("Content-Type") or "")
+            body = await response.read()
+            if "application/json" in content_type.lower() or body.lstrip().startswith(
+                b"{"
+            ):
+                try:
+                    parsed = json.loads(body.decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    parsed = None
+                if isinstance(parsed, dict) and "code" in parsed:
+                    code = parsed.get("code")
+                    if code in (250, 505, 520, 525):
+                        raise SessionExpired(
+                            "EcoleDirecte session expired or requires authentication",
+                            code=code,
+                        )
+                    if code == 404:
+                        return {"code": 404, "data": None}
+                    if code != 200:
+                        raise UpstreamError(
+                            f"EcoleDirecte returned error code {code}", code=code
+                        )
+            if response.status == 404:
+                return {"code": 404, "data": None}
+            if response.status >= 400:
+                raise UpstreamError(
+                    f"EcoleDirecte returned HTTP {response.status}",
+                    code=response.status,
+                )
+            return {
+                "code": 200,
+                "data": {
+                    "content": body,
+                    "content_type": content_type or "application/octet-stream",
+                    "content_disposition": headers.get("Content-Disposition"),
+                },
+            }
 
     @staticmethod
     async def check_response(

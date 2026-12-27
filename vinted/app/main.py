@@ -12,7 +12,7 @@ from starlette.routing import Route
 
 from app.config import Settings, get_settings
 from app.mcp_tools import build_mcp
-from app.models import ItemData, ItemIdQuery, ItemUrlQuery, PriceStats, SearchData, SearchQuery, StatsQuery
+from app.models import ItemData, ItemIdQuery, ItemsData, ItemsQuery, ItemUrlQuery, PriceStats, SearchData, SearchQuery, StatsQuery
 from app.models import BrandsData, BrandsQuery, CatalogsData, CatalogsQuery, SizesData, SizesQuery
 from app.vinted_client import VintedClient, VintedError
 
@@ -140,6 +140,12 @@ def create_app(settings: Settings, client: VintedClient | None = None) -> FastAP
     ):
         """Ouvre une fiche Vinted à partir de son identifiant numérique."""
         return {"ok": True, "data": await vinted.item(item_id, **filters.model_dump())}
+
+    @app.get("/items", operation_id="vinted_items", dependencies=auth, responses=errors,
+             response_model=Success[ItemsData], response_model_exclude_none=True)
+    async def get_items(filters: Annotated[ItemsQuery, Query()]):
+        """Ouvre jusqu'à 20 fiches Vinted en parallèle à partir d'identifiants numériques ou de liens HTTPS."""
+        return {"ok": True, "data": await vinted.items(**filters.model_dump())}
 
     @app.get("/price-stats", operation_id="vinted_price_stats", dependencies=auth, responses=errors,
              response_model=Success[PriceStats], response_model_exclude_none=True)

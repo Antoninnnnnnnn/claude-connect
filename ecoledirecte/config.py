@@ -58,6 +58,9 @@ class Settings(BaseSettings):
         ge=1,
         validation_alias=AliasChoices("ED_MAX_CREDENTIAL_FAILURES"),
     )
+    cache_ttl: float = Field(
+        default=120.0, ge=0, validation_alias=AliasChoices("ED_CACHE_TTL")
+    )
 
     @field_validator("ed_username", mode="before")
     @classmethod

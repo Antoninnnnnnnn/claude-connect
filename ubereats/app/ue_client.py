@@ -38,7 +38,7 @@ from curl_cffi.requests import AsyncSession
 from app import parsers as P
 from app import refs
 from app.config import Settings
-from app.models import ItemSummary
+from app.models import ItemSummary, parse_basket_items
 from app.proxy_pool import ProxyPool, line_label
 from app.traffic_log import log_traffic
 
@@ -1192,8 +1192,8 @@ class UberEatsClient:
 
     async def store_items(self, *, store: str, category: str | None = None, subcategory: str | None = None,
                           query: str | None = None, address: str | None = None, price_min: float | None = None,
-                          price_max: float | None = None, available_only: bool = False, sort: str = "menu",
-                          limit: int = 30, offset: int = 0, include_description: bool = True,
+                          price_max: float | None = None, available_only: bool = False, offers_only: bool = False,
+                          sort: str = "menu", limit: int = 30, offset: int = 0, include_description: bool = True,
                           include_image: bool = False, include_related: bool = False, unit: str | None = None,
                           fields: str | None = None) -> dict[str, Any]:
         store_id = self._store_id(store)
@@ -1263,6 +1263,8 @@ class UberEatsClient:
             items = [i for i in items if i.get("price") is not None and i["price"] <= price_max]
         if available_only:
             items = [i for i in items if not i.get("sold_out")]
+        if offers_only:
+            items = [i for i in items if i.get("promotion")]
         if unit:
             items = [i for i in items if i.get("unit") == unit]
         items = [dict(i) for i in items]
@@ -1342,8 +1344,8 @@ class UberEatsClient:
 
     async def _search_items(self, *, query: str, address: str, vertical: str = "all", stores: int = 10, per_store: int = 3,
                            sort: str = "relevance", open_only: bool = True, pickup: bool = False,
-                           price_min: float | None = None, price_max: float | None = None, include_image: bool = False,
-                           store_query: str | None = None, store_ids: list[str] | None = None,
+                           price_min: float | None = None, price_max: float | None = None, offers_only: bool = False,
+                           include_image: bool = False, store_query: str | None = None, store_ids: list[str] | None = None,
                            include_related: bool = False, unit: str | None = None, fields: str | None = None,
                            exclude_grocery: bool = False) -> dict[str, Any]:
         """Price of a dish/product in the stores `store_ids`, else those a search for `store_query` (a chain name) finds,
@@ -1396,6 +1398,8 @@ class UberEatsClient:
                 ranked = [i for i in ranked if i.get("price") is not None and i["price"] >= price_min]
             if price_max is not None:
                 ranked = [i for i in ranked if i.get("price") is not None and i["price"] <= price_max]
+            if offers_only:
+                ranked = [i for i in ranked if i.get("promotion")]
             if not ranked:
                 continue
             with_match += 1
@@ -1441,6 +1445,122 @@ class UberEatsClient:
             if matched.get(card["id"]):
                 return matched[card["id"]], False  # only what Uber showed: flagged as partial coverage
             raise
+
+    # ---- multi-item basket across stores -----------------------------------------------------
+
+    async def basket(self, **kwargs: Any) -> dict[str, Any]:
+        if self._heavy >= MAX_HEAVY:
+            raise UberEatsError("Trop de comparaisons en cours : chacune interroge Uber Eats une vingtaine de fois. "
+                                "Réessayer dans quelques secondes.", code="busy", status=503, retry_after=10)
+        self._heavy += 1
+        try:
+            return await self._basket(**kwargs)
+        finally:
+            self._heavy -= 1
+
+    async def _basket(self, *, address: str, items: str | list[str], store_ids: list[str] | str | None = None,
+                      stores: int = 4, vertical: str = "grocery", open_only: bool = True, pickup: bool = False,
+                      include_related: bool = False, offers_only: bool = False) -> dict[str, Any]:
+        item_queries = parse_basket_items(items) if isinstance(items, str) else [str(x).strip() for x in items if str(x).strip()]
+        if not 1 <= len(item_queries) <= 15:
+            raise UberEatsError("items doit contenir entre 1 et 15 articles.", code="invalid_parameter", status=422)
+        if isinstance(store_ids, str):
+            store_ids = [part.strip() for part in store_ids.split(",") if part.strip()] or None
+
+        point, location = await self.resolve(address)
+        origin = (point["latitude"], point["longitude"])
+        if store_ids:
+            cards = []
+            for raw in store_ids[:8]:
+                sid = self._store_id(raw)
+                card = {"id": sid, **{k: v for k, v in self._store_header(sid).items() if k != "id"}}
+                if sid in self._store_points:
+                    card["distance_km"] = _km(origin, self._store_points[sid])
+                cards.append(card)
+        else:
+            accept = (lambda c: c["is_open"]) if open_only else (lambda c: True)
+            state = await self._search_state(item_queries[0], point, vertical, "recommended", None, None, False, False,
+                                             pickup, None, 0, stores, accept)
+            cards, _ = self._slice(state, 0, stores, accept)
+
+        async def fetch_one(card: dict, query: str) -> list[dict[str, Any]]:
+            grocery = self._store_types.get(card["id"]) == "grocery" or vertical in ("grocery", "alcohol")
+            try:
+                return await self._instore(card["id"], query, point, grocery=grocery)
+            except UberEatsError as exc:
+                if exc.status == 404:
+                    return []
+                raise
+
+        pairs = [(store_idx, item_idx) for store_idx in range(len(cards)) for item_idx in range(len(item_queries))]
+        raw_results = await asyncio.gather(*(fetch_one(cards[si], item_queries[ii]) for si, ii in pairs),
+                                           return_exceptions=True)
+
+        per_store: list[list[Any]] = [[None] * len(item_queries) for _ in cards]
+        for (si, ii), res in zip(pairs, raw_results):
+            per_store[si][ii] = res
+
+        ranked_stores: list[dict[str, Any]] = []
+        failed_stores = 0
+        for card, query_results in zip(cards, per_store):
+            if all(isinstance(r, BaseException) for r in query_results):
+                failed_stores += 1
+                continue
+            matched_items: list[dict[str, Any]] = []
+            missing_items: list[str] = []
+            for q, found in zip(item_queries, query_results):
+                if isinstance(found, BaseException):
+                    missing_items.append(q)
+                    continue
+                candidates = self._annotate(self._mark_kinds(card["id"], found), q, include_related)
+                candidates = [i for i in candidates if not i.get("sold_out")]
+                if offers_only:
+                    candidates = [i for i in candidates if i.get("promotion")]
+                if not candidates:
+                    missing_items.append(q)
+                    continue
+                best = rank(candidates, "price_asc")[0]
+                matched_items.append({
+                    "query": q,
+                    "id": best["id"],
+                    "name": best.get("name"),
+                    "price": best.get("price"),
+                    "unit_price": best.get("unit_price"),
+                    "unit": best.get("unit"),
+                    "promotion": best.get("promotion"),
+                    "match": best.get("match"),
+                })
+            total_price = round(sum(i["price"] for i in matched_items if i.get("price") is not None), 2)
+            store_ref = {k: card.get(k) for k in ("id", "name", "url", "rating", "eta_min", "eta_max", "distance_km", "is_open")}
+            store_ref["type"] = self._type_of(card["id"], None, vertical)
+            ranked_stores.append({
+                "store": {k: v for k, v in store_ref.items() if v is not None},
+                "total_price": total_price,
+                "matched_count": len(matched_items),
+                "requested_count": len(item_queries),
+                "missing_items": missing_items,
+                "matched_items": matched_items,
+            })
+
+        if failed_stores and not ranked_stores and failed_stores == len(cards):
+            raise UberEatsError("Recherche dans les magasins impossible pour le moment.", code="upstream_unavailable",
+                                status=502, retry_after=5)
+
+        ranked_stores.sort(key=lambda s: (-s["matched_count"], s["total_price"]))
+        hint = None
+        if not ranked_stores:
+            hint = "Aucun magasin trouvé autour de cette adresse pour ce panier."
+        elif all(s["matched_count"] == 0 for s in ranked_stores):
+            hint = "Aucun article trouvé dans ces magasins : essaie des mots plus courts ou include_related=true."
+        return {
+            "location": location,
+            "requested_items": item_queries,
+            "stores_searched": len(cards),
+            "failed_stores": failed_stores or None,
+            "hint": hint,
+            "count": len(ranked_stores),
+            "stores": ranked_stores,
+        }
 
 
 def rank(items: list[dict], sort: str) -> list[dict]:

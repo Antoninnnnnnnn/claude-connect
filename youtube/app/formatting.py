@@ -1,6 +1,7 @@
 """Shape raw caption snippets into a compact, citable, pageable response."""
 
 import re
+import unicodedata
 from typing import Any
 
 
@@ -9,6 +10,13 @@ WHITESPACE_RE = re.compile(r"\s+")
 
 def clean_text(text: str) -> str:
     return WHITESPACE_RE.sub(" ", text or "").strip()
+
+
+def fold_text(text: str) -> str:
+    """Case-fold and strip diacritics so accent-insensitive searches match cleanly."""
+    normalized = unicodedata.normalize("NFD", text or "")
+    stripped = "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
+    return WHITESPACE_RE.sub(" ", stripped).strip().casefold()
 
 
 def format_timestamp(seconds: float) -> str:
@@ -111,3 +119,120 @@ def duration(snippets: list[dict[str, Any]]) -> float | None:
         return None
     last = snippets[-1]
     return round(last["start"] + last["duration"], 2)
+
+
+def search_snippets(
+    snippets: list[dict[str, Any]],
+    query: str,
+    *,
+    context_segments: int = 1,
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """Case-insensitive, accent-folded substring or multi-word search across caption snippets."""
+    cleaned_query = clean_text(query)
+    folded_query = fold_text(cleaned_query)
+    ctx_n = max(0, min(5, int(context_segments)))
+    cleaned = [
+        {
+            "start": float(snippet["start"]),
+            "duration": float(snippet["duration"]),
+            "text": text,
+            "folded": fold_text(text),
+        }
+        for snippet in snippets
+        if (text := clean_text(snippet.get("text", "")))
+    ]
+    if not folded_query or not cleaned:
+        return {"query": cleaned_query, "match_count": 0, "matches": []}
+
+    words = folded_query.split()
+    all_matches: list[dict[str, Any]] = []
+    n = len(cleaned)
+    for idx, item in enumerate(cleaned):
+        haystack = item["folded"]
+        if len(words) == 1:
+            matched = folded_query in haystack
+        else:
+            matched = folded_query in haystack or all(word in haystack for word in words)
+            if not matched and idx + 1 < n:
+                next_haystack = cleaned[idx + 1]["folded"]
+                if folded_query in f"{haystack} {next_haystack}" and folded_query not in next_haystack:
+                    matched = True
+        if not matched:
+            continue
+        lo = max(0, idx - ctx_n)
+        hi = min(n, idx + ctx_n + 1)
+        context_text = " ".join(cleaned[j]["text"] for j in range(lo, hi))
+        all_matches.append(
+            {
+                "start": round(item["start"], 2),
+                "duration": round(item["duration"], 2),
+                "timestamp": format_timestamp(item["start"]),
+                "text": item["text"],
+                "context": context_text,
+            }
+        )
+
+    if max_chars is not None and max_chars > 0 and all_matches:
+        kept: list[dict[str, Any]] = []
+        used = 0
+        for match in all_matches:
+            cost = len(match["context"]) + len(match["text"]) + 32
+            if kept and used + cost > max_chars:
+                break
+            kept.append(match)
+            used += cost
+        if len(kept) < len(all_matches):
+            return {
+                "query": cleaned_query,
+                "match_count": len(kept),
+                "total_matches": len(all_matches),
+                "truncated": True,
+                "matches": kept,
+            }
+
+    return {"query": cleaned_query, "match_count": len(all_matches), "matches": all_matches}
+
+
+def format_transcript_response(
+    result: dict[str, Any],
+    *,
+    output: str = "text",
+    start: float | None = None,
+    end: float | None = None,
+    max_chars: int,
+    paragraph_seconds: float = 45,
+    include_languages: bool = False,
+    q: str | None = None,
+    context_segments: int = 1,
+) -> dict[str, Any]:
+    """Assemble the public /transcript (and MCP youtube_transcript) payload."""
+    data: dict[str, Any] = {
+        key: result[key]
+        for key in ("video_id", "url", "title", "channel", "language_code", "language", "is_generated", "fallback")
+        if result.get(key) is not None
+    }
+    data["duration"] = result.get("length_seconds") or duration(result["snippets"])
+    if start is not None:
+        data["start"] = start
+    if end is not None:
+        data["end"] = end
+    if q is not None:
+        selected = window(result["snippets"], start, end)
+        data.update(search_snippets(selected, q, context_segments=context_segments, max_chars=max_chars))
+    else:
+        data.update(
+            render(
+                result["snippets"],
+                output=output,
+                start=start,
+                end=end,
+                max_chars=max_chars,
+                paragraph_seconds=paragraph_seconds,
+            )
+        )
+    if include_languages or result.get("fallback"):
+        # On a fallback the agent needs the list to decide whether to retry.
+        data["available_languages"] = result["available_languages"]
+    data["cached"] = result["cached"]
+    return data

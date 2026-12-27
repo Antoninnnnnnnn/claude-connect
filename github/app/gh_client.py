@@ -1,4 +1,6 @@
 import base64
+import copy
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 from urllib.parse import quote
@@ -81,6 +83,23 @@ class GitHubClient:
             headers=self._git_auth(token),
             transport=transport,
         )
+        self.requests: int = 0
+        self.etag_hits: int = 0
+        self._cache: OrderedDict[tuple[str, tuple[tuple[str, str], ...]], tuple[str, Any]] = OrderedDict()
+
+    @staticmethod
+    def _cache_key(path: str, params: Mapping[str, Any] | None) -> tuple[str, tuple[tuple[str, str], ...]]:
+        normalized = tuple(
+            sorted((str(k), str(v)) for k, v in (params or {}).items() if v is not None)
+        )
+        return (path, normalized)
+
+    def cache_stats(self) -> dict[str, int]:
+        return {
+            "requests": self.requests,
+            "etag_hits": self.etag_hits,
+            "cache_entries": len(self._cache),
+        }
 
     @staticmethod
     def _git_auth(token: str) -> dict[str, str]:
@@ -95,12 +114,31 @@ class GitHubClient:
         await self.git.aclose()
 
     async def api_json(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
+        max_entries = self.settings.gh_cache_max_entries
+        cache_key = self._cache_key(path, params)
+        cached = self._cache.get(cache_key) if max_entries > 0 else None
+        headers = {"If-None-Match": cached[0]} if cached is not None else None
+        self.requests += 1
         try:
-            response = await self.api.get(path, params=params)
+            response = await self.api.get(path, params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise GitHubError(f"GitHub unreachable: {type(exc).__name__}") from exc
+        if response.status_code == 304 and cached is not None:
+            self.etag_hits += 1
+            self._cache.move_to_end(cache_key)
+            return copy.deepcopy(cached[1])
         raise_for_upstream(response)
-        return response.json()
+        data = response.json()
+        if max_entries > 0:
+            etag = response.headers.get("etag")
+            if etag:
+                self._cache[cache_key] = (etag, copy.deepcopy(data))
+                self._cache.move_to_end(cache_key)
+                while len(self._cache) > max_entries:
+                    self._cache.popitem(last=False)
+            else:
+                self._cache.pop(cache_key, None)
+        return data
 
     async def api_stream(
         self,

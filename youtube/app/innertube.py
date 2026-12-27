@@ -70,6 +70,10 @@ SEARCH_SORTS = {"relevance": 0, "views": 3}
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,64}$")
 HANDLE_RE = re.compile(r"^@?[A-Za-z0-9._-]{3,100}$")
+_CHAPTER_LINE_RE = re.compile(
+    r"^\s*[\[\(]?(?P<ts>(?:\d{1,2}:)?\d{1,2}:[0-5]\d)[\]\)]?\s*(?:[-–—:|•·]\s*|\s+)(?P<title>.+?)\s*$"
+)
+_CHAPTER_TITLE_PREFIX_RE = re.compile(r"^[\s\-–—:|•·]+")
 
 
 class InvalidReference(ValueError):
@@ -483,6 +487,71 @@ def is_bot_block(payload: dict[str, Any]) -> bool:
     return True
 
 
+def _timestamp_to_seconds(ts: str) -> int | None:
+    parts = ts.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        minutes, secs = nums
+        if secs >= 60:
+            return None
+        return minutes * 60 + secs
+    if len(nums) == 3:
+        hours, minutes, secs = nums
+        if minutes >= 60 or secs >= 60:
+            return None
+        return hours * 3600 + minutes * 60 + secs
+    return None
+
+
+def _is_strictly_ascending(chapters: list[dict[str, Any]]) -> bool:
+    return all(chapters[i]["start_seconds"] < chapters[i + 1]["start_seconds"] for i in range(len(chapters) - 1))
+
+
+def parse_chapters(description: str | None) -> list[dict[str, Any]] | None:
+    """Extract timestamped chapters from a video description.
+
+    Requires lines starting with `[H:]MM:SS` and at least 2 timestamps in strictly
+    ascending order. Returns None when no valid chapter list is found.
+    """
+    if not description:
+        return None
+    all_entries: list[dict[str, Any]] = []
+    blocks: list[list[dict[str, Any]]] = []
+    current_block: list[dict[str, Any]] = []
+
+    for raw_line in description.splitlines():
+        if not raw_line.strip():
+            continue
+        match = _CHAPTER_LINE_RE.match(raw_line)
+        if match:
+            ts = match.group("ts")
+            secs = _timestamp_to_seconds(ts)
+            title = _CHAPTER_TITLE_PREFIX_RE.sub("", match.group("title")).strip()
+            if secs is not None and title:
+                entry = {"start_seconds": secs, "timestamp": ts, "title": title}
+                all_entries.append(entry)
+                current_block.append(entry)
+                continue
+        if current_block:
+            blocks.append(current_block)
+            current_block = []
+    if current_block:
+        blocks.append(current_block)
+
+    if len(all_entries) < 2:
+        return None
+    if _is_strictly_ascending(all_entries):
+        return all_entries
+
+    valid_blocks = [block for block in blocks if len(block) >= 2 and _is_strictly_ascending(block)]
+    if not valid_blocks:
+        return None
+    return max(valid_blocks, key=len)
+
+
 def parse_video(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Metadata from the WEB player answer. None when the video does not exist.
 
@@ -502,6 +571,7 @@ def parse_video(payload: dict[str, Any]) -> dict[str, Any] | None:
             return None
 
     video_id = details["videoId"]
+    description = (details.get("shortDescription") or "").strip() or None
     return _clean(
         {
             "id": video_id,
@@ -514,7 +584,189 @@ def parse_video(payload: dict[str, Any]) -> dict[str, Any] | None:
             "category": micro.get("category"),
             "is_live": True if details.get("isLiveContent") else None,
             "keywords": (details.get("keywords") or [])[:20],
-            "description": (details.get("shortDescription") or "").strip() or None,
+            "description": description,
+            "chapters": parse_chapters(description),
             "url": watch_url(video_id),
         }
     )
+
+
+# ------------------------------------------------------------------ comments
+
+
+def _parse_reply_count(value: Any) -> int | str:
+    if isinstance(value, int):
+        return value
+    raw = str(value or "").strip()
+    if not raw:
+        return 0
+    if raw.isdigit():
+        return int(raw)
+    return raw
+
+
+def _first_token(node: Any) -> str | None:
+    for key in ("token", "continuation"):
+        for found in find_all(node, key):
+            if isinstance(found, str) and found:
+                return found
+    return None
+
+
+def parse_comments_sort_tokens(payload: dict[str, Any]) -> dict[str, str]:
+    """Extract 'top' and 'newest' continuation tokens from a comments sort menu if present."""
+    for menu in find_all(payload, "sortFilterSubMenuRenderer"):
+        if not isinstance(menu, dict):
+            continue
+        sub_items = menu.get("subMenuItems")
+        if not isinstance(sub_items, list) or not sub_items:
+            continue
+        tokens: list[str] = []
+        for item in sub_items:
+            if not isinstance(item, dict):
+                continue
+            tok = _first_token(item.get("serviceEndpoint")) or _first_token(item.get("continuation"))
+            if tok:
+                tokens.append(tok)
+        if tokens:
+            result = {"top": tokens[0]}
+            if len(tokens) >= 2:
+                result["newest"] = tokens[1]
+            return result
+    return {}
+
+
+def parse_comments_continuation(payload: dict[str, Any], *, sort: str = "top") -> str | None:
+    """Find the comments section continuation token in an initial /next response."""
+    sort_tokens = parse_comments_sort_tokens(payload)
+    if sort in sort_tokens:
+        return sort_tokens[sort]
+
+    # Primary watch results: itemSectionRenderer with sectionIdentifier="comment-item-section".
+    for section in find_all(payload, "itemSectionRenderer"):
+        if not isinstance(section, dict):
+            continue
+        section_id = section.get("sectionIdentifier") or section.get("targetId") or ""
+        if "comment" not in str(section_id).lower():
+            continue
+        for cont in find_all(section, "continuationItemRenderer"):
+            tok = _first_token(cont)
+            if tok:
+                return tok
+
+    # Engagement panel fallback (engagement-panel-comments-section).
+    for panel in payload.get("engagementPanels", []) if isinstance(payload.get("engagementPanels"), list) else []:
+        renderer = panel.get("engagementPanelSectionListRenderer") if isinstance(panel, dict) else None
+        if not isinstance(renderer, dict):
+            continue
+        ident = str(renderer.get("panelIdentifier") or renderer.get("targetId") or "").lower()
+        if "comment" not in ident:
+            continue
+        for cont in find_all(renderer, "continuationItemRenderer"):
+            tok = _first_token(cont)
+            if tok:
+                return tok
+    return None
+
+
+def _parse_comment_entity(entity: dict[str, Any]) -> dict[str, Any] | None:
+    props = entity.get("properties")
+    if not isinstance(props, dict):
+        return None
+    content = text(props.get("content"))
+    if content is None:
+        return None
+    author_obj = entity.get("author") if isinstance(entity.get("author"), dict) else {}
+    toolbar = entity.get("toolbar") if isinstance(entity.get("toolbar"), dict) else {}
+    likes = (toolbar.get("likeCountNotliked") or "").strip() or "0"
+    return {
+        "author": (author_obj.get("displayName") or "").strip(),
+        "text": content,
+        "likes": likes,
+        "published": (props.get("publishedTime") or "").strip(),
+        "reply_count": _parse_reply_count(toolbar.get("replyCount")),
+    }
+
+
+def _parse_comment_renderer(node: dict[str, Any]) -> dict[str, Any] | None:
+    content = text(node.get("contentText"))
+    if content is None:
+        return None
+    return {
+        "author": text(node.get("authorText")) or "",
+        "text": content,
+        "likes": text(node.get("voteCount")) or "0",
+        "published": text(node.get("publishedTimeText")) or "",
+        "reply_count": _parse_reply_count(node.get("replyCount")),
+    }
+
+
+def parse_comments(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+    """Parse comments and the next continuation token from a /next continuation answer.
+
+    Handles both modern `commentEntityPayload` (frameworkUpdates.entityBatchUpdate.mutations)
+    and legacy `commentRenderer` shapes.
+    """
+    entities_by_key: dict[str, dict[str, Any]] = {}
+    entities_ordered: list[dict[str, Any]] = []
+    mutations = (
+        (payload.get("frameworkUpdates") or {})
+        .get("entityBatchUpdate", {})
+        .get("mutations", [])
+    )
+    if isinstance(mutations, list):
+        for mutation in mutations:
+            if not isinstance(mutation, dict):
+                continue
+            entity = (mutation.get("payload") or {}).get("commentEntityPayload")
+            if not isinstance(entity, dict):
+                continue
+            parsed = _parse_comment_entity(entity)
+            if parsed is None:
+                continue
+            entities_ordered.append(parsed)
+            for key_candidate in (entity.get("key"), mutation.get("entityKey")):
+                if isinstance(key_candidate, str) and key_candidate:
+                    entities_by_key[key_candidate] = parsed
+
+    comments: list[dict[str, Any]] = []
+    next_tokens: list[str] = []
+    actions = [
+        *(payload.get("onResponseReceivedEndpoints") or []),
+        *(payload.get("onResponseReceivedActions") or []),
+        *(payload.get("onResponseReceivedCommands") or []),
+    ]
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        for key in ("reloadContinuationItemsCommand", "appendContinuationItemsAction"):
+            items = (action.get(key) or {}).get("continuationItems")
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if "continuationItemRenderer" in item:
+                    tok = _first_token(item["continuationItemRenderer"])
+                    if tok:
+                        next_tokens.append(tok)
+                    continue
+                thread = item.get("commentThreadRenderer")
+                if not isinstance(thread, dict):
+                    continue
+                cvm = (thread.get("commentViewModel") or {}).get("commentViewModel")
+                if isinstance(cvm, dict):
+                    ckey = cvm.get("commentKey")
+                    if isinstance(ckey, str) and ckey in entities_by_key:
+                        comments.append(entities_by_key[ckey])
+                        continue
+                cr = (thread.get("comment") or {}).get("commentRenderer")
+                if isinstance(cr, dict):
+                    parsed = _parse_comment_renderer(cr)
+                    if parsed is not None:
+                        comments.append(parsed)
+
+    if not comments and entities_ordered:
+        comments = entities_ordered
+
+    return comments, (next_tokens[-1] if next_tokens else None)

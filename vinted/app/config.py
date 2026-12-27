@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     vinted_proxy_max_wait: float = Field(default=5.0, ge=0, validation_alias="VINTED_PROXY_MAX_WAIT")
     # Sticky session lifetime minus a margin: past it the provider swaps the IP, so the line's cookies are dropped.
     vinted_proxy_sticky_ttl: float = Field(default=1740.0, ge=0, validation_alias="VINTED_PROXY_STICKY_TTL")
+    proxy_dns_ttl: float = Field(default=900.0, ge=0, validation_alias="VINTED_PROXY_DNS_TTL")
+    hedge_after: float = Field(default=3.5, ge=0, le=30, validation_alias="VINTED_HEDGE_AFTER")
     vinted_proxy_cooldown: float = Field(default=600.0, ge=0, validation_alias="VINTED_PROXY_COOLDOWN")
     # true : toujours passer par le proxy (nouvelle IP de sortie a chaque requete), jamais en direct.
     vinted_proxy_always: bool = Field(default=False, validation_alias="VINTED_PROXY_ALWAYS")

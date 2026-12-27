@@ -3,6 +3,7 @@ import logging
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, TypeVar
 
 import requests
@@ -23,10 +24,11 @@ from youtube_transcript_api import (
 
 from app import innertube
 from app.config import Settings
+from app.formatting import search_snippets
 from app.light import full_api_factory, light_api_factory
 from app.proxy_pool import ProxyPool, line_label
 from app.traffic_log import log_traffic
-from app.video_id import watch_url
+from app.video_id import InvalidVideo, parse_video_id, watch_url
 
 
 logger = logging.getLogger(__name__)
@@ -77,6 +79,8 @@ def _classify_url(url: str) -> str:
         return "player"
     if "/youtubei/v1/browse" in url:
         return "browse"
+    if "/youtubei/v1/next" in url:
+        return "next"
     if "/navigation/resolve_url" in url:
         return "resolve"
     if "/api/timedtext" in url:
@@ -276,6 +280,7 @@ class YouTubeClient:
         self._direct_cooldown_until: dict[str, float] = {}
         self._cache: dict[Any, tuple[float, Any]] = {}
         self._browse_cache: dict[Any, tuple[float, Any]] = {}
+        self._video_cache: dict[Any, tuple[float, Any]] = {}
         self._traffic: dict[str, int] = {
             "requests": 0,
             "proxy_requests": 0,
@@ -310,7 +315,15 @@ class YouTubeClient:
         self._store(("languages", video_id), data)
         return {"video_id": video_id, "cached": False, **data}
 
-    def transcript(self, video_id: str, *, languages: list[str] | None, strict: bool = False) -> dict[str, Any]:
+    def transcript(
+        self,
+        video_id: str,
+        *,
+        languages: list[str] | None,
+        strict: bool = False,
+        q: str | None = None,
+        context_segments: int = 1,
+    ) -> dict[str, Any]:
         """Fetch one transcript as plain snippet dicts, plus what describes it.
 
         The cache is keyed on the resolved track, not on the requested languages:
@@ -327,7 +340,10 @@ class YouTubeClient:
                 raise language_miss(tracks, wanted)
             cached = self._cached(self._transcript_key(video_id, tracks[index]), kind="captions")
             if cached is not None:
-                return {**cached, "fallback": fallback, "available_languages": tracks, "cached": True}
+                result = {**cached, "fallback": fallback, "available_languages": tracks, "cached": True}
+                if q is not None and q.strip():
+                    result.update(search_snippets(result["snippets"], q, context_segments=context_segments))
+                return result
 
         def work(api: Any, session: requests.Session) -> dict[str, Any]:
             found = list(api.list(video_id))
@@ -363,7 +379,10 @@ class YouTubeClient:
             self._store(self._transcript_key(video_id, tracks[index]), data)
             return {**data, "fallback": fallback, "available_languages": tracks}
 
-        return {**self._with_retries(video_id, work), "cached": False}
+        result = {**self._with_retries(video_id, work), "cached": False}
+        if q is not None and q.strip():
+            result.update(search_snippets(result["snippets"], q, context_segments=context_segments))
+        return result
 
     @staticmethod
     def _transcript_key(video_id: str, track: dict[str, Any]) -> tuple[Any, ...]:
@@ -459,6 +478,97 @@ class YouTubeClient:
         if data is None:
             raise YouTubeError(404, "video_unavailable", "Video unavailable (deleted, private or wrong ID).")
         return data
+
+    def videos(self, video_ids: list[str], *, max_workers: int = 4) -> dict[str, Any]:
+        """Fetch up to 20 videos in parallel with bounded concurrency, preserving requested order."""
+        if len(video_ids) > 20:
+            raise YouTubeError(422, "too_many_videos", "At most 20 video IDs are allowed per request.")
+
+        unique_ids: list[str] = []
+        seen: set[str] = set()
+        errors: dict[str, dict[str, str]] = {}
+
+        for raw in video_ids:
+            try:
+                vid = parse_video_id(raw)
+            except InvalidVideo as exc:
+                errors[raw] = {"error_code": "invalid_video_id", "error": str(exc)}
+                continue
+            if vid not in seen:
+                seen.add(vid)
+                unique_ids.append(vid)
+
+        if not unique_ids:
+            return {"items": [], "count": 0, "errors": errors}
+
+        results: dict[str, dict[str, Any]] = {}
+        workers = max(1, min(int(max_workers), len(unique_ids), 8))
+
+        def fetch_one(vid: str) -> tuple[str, dict[str, Any] | None, dict[str, str] | None]:
+            try:
+                return vid, self.video(vid), None
+            except YouTubeError as exc:
+                return vid, None, {"error_code": exc.code, "error": str(exc)}
+            except Exception as exc:  # noqa: BLE001
+                mapped = map_error(exc)
+                return vid, None, {"error_code": mapped.code, "error": str(mapped)}
+
+        if workers == 1:
+            outcomes = [fetch_one(vid) for vid in unique_ids]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                outcomes = list(pool.map(fetch_one, unique_ids))
+
+        for vid, data, err in outcomes:
+            if data is not None:
+                results[vid] = data
+            elif err is not None:
+                errors[vid] = err
+
+        items = [results[vid] for vid in unique_ids if vid in results]
+        return {"items": items, "count": len(items), "errors": errors}
+
+    def comments(self, video_id: str, *, limit: int = 20, sort: str = "top") -> dict[str, Any]:
+        """Fetch top or newest comments for a video via InnerTube /youtubei/v1/next."""
+        if sort not in ("top", "newest"):
+            raise YouTubeError(422, "invalid_sort", "sort must be 'top' or 'newest'.")
+        target_limit = max(1, min(100, int(limit)))
+        cache_key = ("comments", video_id, sort, target_limit)
+        cached = self._cached(cache_key, browse=True, kind="next")
+        if cached is not None:
+            return {**cached, "comments": list(cached["comments"])}
+
+        initial = self._innertube("next", {"videoId": video_id}, f"comments {video_id}")
+        initial_sort_tokens = innertube.parse_comments_sort_tokens(initial)
+        token = innertube.parse_comments_continuation(initial, sort=sort)
+        if not token:
+            empty = {"video_id": video_id, "count": 0, "comments": []}
+            self._store(cache_key, empty, browse=True)
+            return {**empty, "comments": []}
+
+        collected: list[dict[str, Any]] = []
+        pages_left = max(1, self.settings.yt_max_pages)
+        switched_sort = sort in initial_sort_tokens
+
+        while token and len(collected) < target_limit and pages_left > 0:
+            payload = self._innertube("next", {"continuation": token}, f"comments {video_id} page")
+            pages_left -= 1
+            if sort == "newest" and not switched_sort:
+                switched_sort = True
+                page_sorts = innertube.parse_comments_sort_tokens(payload)
+                newest_token = page_sorts.get("newest")
+                if newest_token and newest_token != token:
+                    token = newest_token
+                    pages_left = max(1, pages_left)
+                    continue
+            page_comments, next_token = innertube.parse_comments(payload)
+            room = target_limit - len(collected)
+            collected.extend(page_comments[:room])
+            token = next_token
+
+        result = {"video_id": video_id, "count": len(collected), "comments": collected}
+        self._store(cache_key, result, browse=True)
+        return {**result, "comments": list(collected)}
 
     def _resolve_channel(self, channel: str) -> str:
         kind, value = innertube.parse_channel_ref(channel)
@@ -658,10 +768,11 @@ class YouTubeClient:
         label: str,
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """POST one innertube WEB call, cached briefly on its exact body."""
+        """POST one innertube WEB call, cached briefly on its exact body (longer for /player)."""
         scope = _endpoint_scope(endpoint)
+        is_video = endpoint == "player"
         key = ("innertube", endpoint, json.dumps(body, sort_keys=True), json.dumps(headers or {}, sort_keys=True))
-        cached = self._cached(key, browse=True, kind=scope)
+        cached = self._cached(key, browse=not is_video, video=is_video, kind=scope)
         if cached is not None:
             return cached
         context = innertube.web_context(self.settings.yt_web_client_version, self.settings.yt_hl, self.settings.yt_gl)
@@ -700,7 +811,7 @@ class YouTubeClient:
             return payload
 
         payload = self._attempts(label, work, scope=scope)
-        self._store(key, payload, browse=True)
+        self._store(key, payload, browse=not is_video, video=is_video)
         return payload
 
     def _oembed(self, session: requests.Session, video_id: str) -> dict[str, Any]:
@@ -727,13 +838,15 @@ class YouTubeClient:
 
     # ------------------------------------------------------------------- cache
 
-    def _cache_for(self, browse: bool) -> tuple[dict[Any, tuple[float, Any]], float, int]:
+    def _cache_for(self, browse: bool = False, *, video: bool = False) -> tuple[dict[Any, tuple[float, Any]], float, int]:
+        if video:
+            return self._video_cache, float(self.settings.yt_video_cache_ttl), int(self.settings.yt_browse_cache_max_entries)
         if browse:
             return self._browse_cache, float(self.settings.yt_browse_cache_ttl), int(self.settings.yt_browse_cache_max_entries)
         return self._cache, float(self.settings.yt_cache_ttl), int(self.settings.yt_cache_max_entries)
 
-    def _cached(self, key: Any, browse: bool = False, *, kind: str | None = None) -> Any | None:
-        cache, ttl, _ = self._cache_for(browse)
+    def _cached(self, key: Any, browse: bool = False, *, video: bool = False, kind: str | None = None) -> Any | None:
+        cache, ttl, _ = self._cache_for(browse, video=video)
         if ttl <= 0:
             return None
         now = time.monotonic()
@@ -751,8 +864,8 @@ class YouTubeClient:
             log_traffic("youtube", kind, "cache", 0)
         return data
 
-    def _store(self, key: Any, data: Any, browse: bool = False) -> None:
-        cache, ttl, max_entries = self._cache_for(browse)
+    def _store(self, key: Any, data: Any, browse: bool = False, *, video: bool = False) -> None:
+        cache, ttl, max_entries = self._cache_for(browse, video=video)
         if ttl <= 0:
             return
         max_entries = max(1, max_entries)

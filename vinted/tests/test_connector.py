@@ -385,7 +385,7 @@ def test_openapi_and_mcp_use_dedicated_credential(settings):
         ))
         assert init.status_code == 200 and "tools" in init.json()["result"]["capabilities"]
         tools = api.post("/mcp", headers=headers, json=rpc("tools/list")).json()["result"]["tools"]
-        assert {tool["name"] for tool in tools} == {"vinted_item", "vinted_search", "vinted_price_stats", "vinted_brands", "vinted_catalogs", "vinted_sizes"}
+        assert {tool["name"] for tool in tools} == {"vinted_item", "vinted_items", "vinted_search", "vinted_price_stats", "vinted_brands", "vinted_catalogs", "vinted_sizes"}
         assert all(tool["annotations"]["readOnlyHint"] for tool in tools)
         result = api.post("/mcp", headers=headers, json=rpc(
             "tools/call", name="vinted_search", arguments={"filters": {"query": "Nike"}}

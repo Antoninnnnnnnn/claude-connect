@@ -124,3 +124,87 @@ async def test_message_detail_uses_the_authenticated_session_and_version():
     assert json.loads(client._session.kwargs["data"]["data"]) == {
         "anneeMessages": "2026-2027"
     }
+
+
+@pytest.mark.anyio
+async def test_download_file_returns_bytes_and_handles_upstream_errors():
+    import json
+
+    class DownloadResponse:
+        def __init__(self, body: bytes, status=200, headers=None):
+            self._body = body
+            self.status = status
+            self.headers = headers or {}
+
+        async def read(self):
+            return self._body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    class Session:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def post(self, url, **kwargs):
+            self.url = url
+            self.kwargs = kwargs
+            return self._resp
+
+    client = EDClient("user", "password", {}, api_version="test-version")
+    client._session = Session(
+        DownloadResponse(b"PDFDATA", 200, {"Content-Type": "application/pdf"})
+    )
+    res = await client.download_file("student", 501, "PIECE_JOINTE")
+    assert res["code"] == 200
+    assert res["data"]["content"] == b"PDFDATA"
+    assert res["data"]["content_type"] == "application/pdf"
+    assert client._session.url.endswith("/telechargement.awp")
+    assert client._session.kwargs["params"] == {
+        "verbe": "get",
+        "v": "test-version",
+        "fichierId": "501",
+        "leTypeDeFichier": "PIECE_JOINTE",
+    }
+
+    # Expired session returned as JSON body triggers SessionExpired
+    client._session = Session(
+        DownloadResponse(
+            json.dumps({"code": 525, "message": "expired"}).encode(),
+            200,
+            {"Content-Type": "application/json"},
+        )
+    )
+    with pytest.raises(SessionExpired):
+        await client.download_file("student", 501, "PIECE_JOINTE")
+
+    # HTTP 404 maps to code 404 data None
+    client._session = Session(DownloadResponse(b"", 404))
+    assert await client.download_file("student", 501, "PIECE_JOINTE") == {
+        "code": 404,
+        "data": None,
+    }
+
+
+def test_response_ttl_cache_expiry_and_isolation():
+    from ed_client import ResponseTTLCache
+
+    now = [0.0]
+    cache = ResponseTTLCache(max_entries=2, clock=lambda: now[0])
+    key = cache.make_key("/grades", {"annee_scolaire": "2025-2026"})
+    payload = {"ok": True, "data": {"items": [1]}}
+    cache.set(key, payload, ttl=10.0)
+    payload["data"]["items"].append(2)
+
+    hit, got = cache.get(key, ttl=10.0)
+    assert hit is True
+    assert got == {"ok": True, "data": {"items": [1]}}
+    assert cache.stats(ttl=10.0) == {"entries": 1, "hits": 1, "ttl_s": 10.0}
+
+    now[0] = 10.0
+    hit, got = cache.get(key, ttl=10.0)
+    assert hit is False and got is None
+    assert cache.stats(ttl=10.0)["entries"] == 0

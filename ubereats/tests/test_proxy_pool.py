@@ -22,6 +22,19 @@ def test_label_hides_credentials():
     assert "secret" not in line_label("http://u:secret@h:1")
 
 
+def test_label_extracts_session_token_before_dash_colon_or_at():
+    assert line_label("http://user-country-fr-session-6k7yab-time-30:secret@gw.example:1000") == "session-6k7yab"
+    assert line_label("http://user-country-fr-session-9z1x2c-time-30:secret@gw.example:1000") == "session-9z1x2c"
+    assert line_label("http://user-session-ab12cd:secret@gw.example:1000") == "session-ab12cd"
+    assert line_label("http://user:pass-session-ef34gh@gw.example:1000") == "session-ef34gh"
+    # Fallback when session token is empty or missing
+    assert line_label("http://user-session--time-30:secret@gw.example:1000") == "gw.example:1000"
+    assert line_label("http://user-session-:secret@gw.example:1000") == "gw.example:1000"
+    assert line_label("http://user:secret@gw.example:1000") == "gw.example:1000"
+    assert line_label(None) == "direct"
+    assert line_label("") == "direct"
+
+
 def test_least_recently_used_spreads_over_every_line():
     pool = ProxyPool(["a", "b", "c"], min_gap=60)
     picks = [pool.acquire() for _ in range(3)]

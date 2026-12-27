@@ -22,6 +22,26 @@ def test_label_hides_credentials():
     assert "secret" not in line_label("http://u:secret@h:1")
 
 
+def test_label_extracts_session_token_before_dash_colon_or_at():
+    assert line_label("http://user-country-fr-session-6k7yab-time-30:pass@gw.example:8000") == "session-6k7yab"
+    assert line_label("http://user-session-9z1x2c:secret@gw.example:8000") == "session-9z1x2c"
+    assert line_label("http://user:pass-session-abc123@gw.example:8000") == "session-abc123"
+    assert line_label("http://user-session--time-30:secret@gw.example:8000") == "gw.example:8000"
+    assert line_label("http://user:secret-session-@gw.example:8000") == "gw.example:8000"
+    assert line_label(None) == "direct"
+    assert line_label("") == "direct"
+
+
+def test_acquire_avoid_picks_different_line_when_available():
+    pool = ProxyPool(["a", "b"], min_gap=0)
+    first, _ = pool.acquire()
+    second, _ = pool.acquire(avoid={first})
+    assert second != first
+    # Avoiding all lines still falls back cleanly instead of crashing.
+    fallback, _ = pool.acquire(avoid={"a", "b"})
+    assert fallback in {"a", "b"}
+
+
 def test_least_recently_used_spreads_over_every_line():
     pool = ProxyPool(["a", "b", "c"], min_gap=60)
     picks = [pool.acquire() for _ in range(3)]

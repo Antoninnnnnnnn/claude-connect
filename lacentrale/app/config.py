@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     )
 
     api_key: str = Field(default="", validation_alias=AliasChoices("API_KEY"))
+    connector_key: str = Field(default="", validation_alias=AliasChoices("CENTRALE_CONNECTOR_KEY"))
+    rate_limit: int = Field(default=0, validation_alias=AliasChoices("CENTRALE_RATE_LIMIT"))
     # Bind loopback only: these services sit behind the local reverse proxy,
     # nothing should reach them from off-box. Override with CENTRALE_HOST.
     host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("CENTRALE_HOST", "HOST"))
@@ -74,6 +76,12 @@ class Settings(BaseSettings):
     centrale_proxy_rest: float = Field(default=60.0, validation_alias=AliasChoices("CENTRALE_PROXY_REST"))
     centrale_proxy_sticky_ttl: float = Field(default=1740.0, validation_alias=AliasChoices("CENTRALE_PROXY_STICKY_TTL"))
     centrale_proxy_max_wait: float = Field(default=5.0, validation_alias=AliasChoices("CENTRALE_PROXY_MAX_WAIT"))
+    centrale_proxy_dns_ttl: float = Field(default=900.0, validation_alias=AliasChoices("CENTRALE_PROXY_DNS_TTL"))
+    centrale_hedge_after: float = Field(default=3.5, validation_alias=AliasChoices("CENTRALE_HEDGE_AFTER"))
+    centrale_prefetch_key_on_start: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("CENTRALE_PREFETCH_KEY_ON_START"),
+    )
     centrale_session_ttl: float = Field(default=600.0, validation_alias=AliasChoices("CENTRALE_SESSION_TTL"))
     centrale_listing_max_workers: int = Field(
         default=4,

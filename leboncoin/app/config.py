@@ -16,7 +16,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    api_key: str = Field(default="", validation_alias=AliasChoices("API_KEY"))
+    api_key: str = Field(default="", repr=False, validation_alias=AliasChoices("API_KEY"))
+    connector_key: str = Field(default="", repr=False, validation_alias=AliasChoices("LBC_CONNECTOR_KEY"))
+    # 0 = disabled by default so parallel agents are never blocked.
+    rate_limit: int = Field(default=0, ge=0, validation_alias=AliasChoices("LBC_RATE_LIMIT"))
     # Bind loopback only: these services sit behind the local reverse proxy,
     # nothing should reach them from off-box. Override with LBC_HOST.
     host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("LBC_HOST", "HOST"))
@@ -59,6 +62,12 @@ class Settings(BaseSettings):
     lbc_proxy_sticky_ttl: float = Field(default=1740.0, validation_alias=AliasChoices("LBC_PROXY_STICKY_TTL"))
     lbc_cache_max_entries: int = Field(default=512, validation_alias=AliasChoices("LBC_CACHE_MAX_ENTRIES"))
     lbc_ad_cache_max_entries: int = Field(default=2048, validation_alias=AliasChoices("LBC_AD_CACHE_MAX_ENTRIES"))
+    # Cache resolved IPv4 addresses for proxy hostnames to avoid slow DNS lookups on the hot path.
+    lbc_proxy_dns_ttl: float = Field(default=900.0, validation_alias=AliasChoices("LBC_PROXY_DNS_TTL"))
+    # Race slow web/proxy exits against a second line after this many seconds (0 disables).
+    lbc_hedge_after: float = Field(default=3.5, validation_alias=AliasChoices("LBC_HEDGE_AFTER"))
+    # Optionally pre-warm a web session and Next.js buildId on startup in a background thread.
+    lbc_warm_on_start: bool = Field(default=False, validation_alias=AliasChoices("LBC_WARM_ON_START"))
 
     @field_validator(
         "lbc_proxy",

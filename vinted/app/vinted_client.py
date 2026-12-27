@@ -3,14 +3,16 @@ import html as html_lib
 import json
 import math
 import re
+import socket
 import ssl
 import statistics
 import time
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import logging
@@ -20,7 +22,7 @@ from app.catalog import euro_amount, parse_catalog
 from app.config import Settings
 from app.proxy_pool import ProxyPool, line_label
 from app.traffic_log import log_traffic
-from app.models import PriceStats, SearchResult
+from app.models import DomainPriceStats, PriceStats, SearchResult
 from app.reference import ancestry, fold, parse_brands, parse_catalogs, size_group, size_options
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,17 @@ def _terms(value: str) -> set[str]:
     return set(re.findall(r"[^\W_]+", text))
 
 
+def _pick(item: dict[str, Any], fields: str | None) -> dict[str, Any]:
+    """Keep only requested comma-separated fields (always preserving `id` if present)."""
+    if not fields:
+        return item
+    names = {f.strip() for f in fields.split(",") if f.strip()}
+    if not names:
+        return item
+    wanted = names | {"id"}
+    return {k: v for k, v in item.items() if k in wanted}
+
+
 class VintedError(RuntimeError):
     def __init__(self, message: str, *, code: str = "upstream_format", status: int = 502, retry_after: int | None = None):
         super().__init__(message)
@@ -82,6 +95,8 @@ class VintedClient:
                                rest=settings.vinted_proxy_rest, sticky_ttl=settings.vinted_proxy_sticky_ttl,
                                max_wait=settings.vinted_proxy_max_wait)
         self._line_clients: dict[str, httpx.AsyncClient] = {}
+        self._dns: dict[str, tuple[float, str]] = {}
+        self._inflight = 0
         self._gone: OrderedDict[tuple, float] = OrderedDict()
         # id -> "/items/<id>-<slug>" seen in search results: asking the slug path directly skips a 307 hop.
         self._item_paths: OrderedDict[tuple, str] = OrderedDict()
@@ -144,11 +159,38 @@ class VintedClient:
         loop = asyncio.get_running_loop()
         loop.call_later(30, lambda: loop.create_task(client.aclose()))
 
-    async def _pick_client(self) -> tuple[httpx.AsyncClient, str | None]:
+    async def _resolved(self, line: str) -> str:
+        """Proxy URL with its host replaced by a cached IPv4: no DNS lookup on the hot path."""
+        parts = urlsplit(line)
+        host = parts.hostname
+        if not host or not self.settings.proxy_dns_ttl or host.replace(".", "").isdigit():
+            return line
+        cached = self._dns.get(host)
+        if cached and cached[0] > time.monotonic():
+            ip = cached[1]
+        else:
+            try:
+                infos = await asyncio.wait_for(
+                    asyncio.get_running_loop().getaddrinfo(
+                        host, parts.port or 80, family=socket.AF_INET, type=socket.SOCK_STREAM
+                    ),
+                    timeout=4,
+                )
+                ip = infos[0][4][0]
+                self._dns[host] = (time.monotonic() + self.settings.proxy_dns_ttl, ip)
+            except Exception:
+                if not cached:
+                    return line
+                ip = cached[1]  # stale beats a failing resolver
+        netloc = parts.netloc.rsplit("@", 1)
+        hostport = f"{ip}:{parts.port}" if parts.port else ip
+        return urlunsplit(parts._replace(netloc=f"{netloc[0]}@{hostport}" if len(netloc) == 2 else hostport))
+
+    async def _pick_client(self, *, avoid: set[str] | None = None) -> tuple[httpx.AsyncClient, str | None]:
         """Direct client, or the proxy line idle the longest (waiting if every IP was used too recently)."""
         if not self._use_proxy():
             return self._client, None
-        line, wait = self._pool.acquire()
+        line, wait = self._pool.acquire(avoid=avoid)
         if wait > 0:
             await asyncio.sleep(wait)
         client = self._line_clients.get(line)
@@ -157,8 +199,18 @@ class VintedClient:
             self._retire(self._line_clients.pop(line))
             client = None
         if client is None:
-            client = self._line_clients[line] = self._make_client(line)
+            client = self._line_clients[line] = self._make_client(await self._resolved(line))
         return client, line
+
+    def _can_hedge(self) -> bool:
+        """True when a slow proxy GET may safely be hedged onto another exit IP."""
+        if not self.settings.hedge_after or not self._use_proxy() or len(self._pool) < 2:
+            return False
+        max_inflight = min(6, self.settings.vinted_max_concurrency - 1)
+        if max_inflight < 1 or self._inflight > max_inflight:
+            return False
+        stats = self._pool.stats()
+        return stats["lines"] - stats["resting"] >= 2
 
     def _rest_line(self, line: str, reason: str) -> None:
         self._pool.rest(line)
@@ -194,14 +246,16 @@ class VintedClient:
             await client.aclose()
         self._line_clients.clear()
 
-    def _base_url(self, domain: str | None) -> str:
+    def _domain_key(self, domain: str | None) -> str:
         key = (domain or self.settings.default_domain).lower().strip()
         key = key.removeprefix("https://").removeprefix("http://")
         key = key.removeprefix("www.").removeprefix("vinted.")
-        host = DOMAIN_HOSTS.get(key)
-        if not host:
+        if key not in DOMAIN_HOSTS:
             raise VintedError("Domaine Vinted non pris en charge : utiliser fr, de, it ou es.", code="invalid_domain", status=422)
-        return f"https://{host}"
+        return key
+
+    def _base_url(self, domain: str | None) -> str:
+        return f"https://{DOMAIN_HOSTS[self._domain_key(domain)]}"
 
     async def _throttle(self) -> None:
         async with self._lock:
@@ -213,6 +267,59 @@ class VintedClient:
     async def _request_page(
         self, base_url: str, path: str, params: tuple = (), *, stop_on_catalog_footer: bool = False
     ) -> tuple[bytes, str]:
+        wait = self.settings.hedge_after
+        if not wait or not self._use_proxy() or len(self._pool) < 2:
+            return await self._fetch_page(base_url, path, params, stop_on_catalog_footer=stop_on_catalog_footer)
+        first_ctx: dict[str, Any] = {}
+        first = asyncio.create_task(
+            self._fetch_page(base_url, path, params, stop_on_catalog_footer=stop_on_catalog_footer, ctx=first_ctx)
+        )
+        pending: set[asyncio.Task] = {first}
+        try:
+            done, pending = await asyncio.wait(pending, timeout=wait)
+            if done:
+                return await first
+            if not first_ctx.get("line") or not self._can_hedge():
+                return await first
+            self._traffic["hedged"] = self._traffic.get("hedged", 0) + 1
+            second = asyncio.create_task(
+                self._fetch_page(
+                    base_url,
+                    path,
+                    params,
+                    stop_on_catalog_footer=stop_on_catalog_footer,
+                    avoid={first_ctx["line"]},
+                )
+            )
+            pending.add(second)
+            error: BaseException | None = None
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    exc = task.exception()
+                    if exc is None:
+                        return task.result()
+                    if isinstance(exc, VintedError) and exc.status < 500:
+                        raise exc
+                    error = error or exc
+            assert error is not None
+            raise error
+        finally:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
+    async def _fetch_page(
+        self,
+        base_url: str,
+        path: str,
+        params: tuple = (),
+        *,
+        stop_on_catalog_footer: bool = False,
+        ctx: dict[str, Any] | None = None,
+        avoid: set[str] | None = None,
+    ) -> tuple[bytes, str]:
         if self._client is None:
             raise VintedError("Client Vinted indisponible.", code="unavailable", status=503)
         url = httpx.URL(f"{base_url}{path}", params=params) if params else httpx.URL(f"{base_url}{path}")
@@ -221,7 +328,9 @@ class VintedClient:
         session_reset = False
         line_switched = False
         # One line for the whole logical request: redirect hops stay on the same IP and cookie jar.
-        client, line = await self._pick_client()
+        client, line = await self._pick_client(avoid=avoid)
+        if ctx is not None:
+            ctx["line"] = line
         attempt_started = time.monotonic()
         for attempt in range(2):
             try:
@@ -234,92 +343,100 @@ class VintedClient:
                     if retry_after > 0:
                         raise VintedError("Vinted demande de ralentir.", code="rate_limited", status=503, retry_after=retry_after)
                     async with self._slots:
-                        started = attempt_started = time.monotonic()
-                        async with client.stream("GET", url) as response:
-                            try:
-                                status = response.status_code
-                                if response.has_redirect_location:
-                                    dest = url.join(response.headers["location"])
-                                    if dest.path.startswith("/session-refresh") and not session_reset:
-                                        # Stale session cookies: drop them and retry the original URL once.
-                                        session_reset = True
-                                        client.cookies.clear()
-                                        url = original_url
+                        self._inflight += 1
+                        try:
+                            started = attempt_started = time.monotonic()
+                            async with client.stream("GET", url) as response:
+                                try:
+                                    status = response.status_code
+                                    if response.has_redirect_location:
+                                        dest = url.join(response.headers["location"])
+                                        if dest.path.startswith("/session-refresh") and not session_reset:
+                                            # Stale session cookies: drop them and retry the original URL once.
+                                            session_reset = True
+                                            client.cookies.clear()
+                                            url = original_url
+                                            continue
+                                        if dest.scheme != "https" or dest.host != expected_host or dest.port not in (None, 443):
+                                            raise VintedError("Redirection Vinted inattendue.", code="upstream_format")
+                                        url = dest
                                         continue
-                                    if dest.scheme != "https" or dest.host != expected_host or dest.port not in (None, 443):
-                                        raise VintedError("Redirection Vinted inattendue.", code="upstream_format")
-                                    url = dest
-                                    continue
-                                if status == 404 or status == 410:
-                                    raise VintedError("Annonce introuvable ou retirée." if path.startswith("/items/") else "Catalogue Vinted introuvable.",
-                                                      code="item_not_found" if path.startswith("/items/") else "upstream_format",
-                                                      status=404 if path.startswith("/items/") else 502)
-                                if status in (401, 403, 429):
-                                    if line is None and status != 429 and self._enter_proxy_mode():
-                                        client, line = await self._pick_client()
-                                        continue
-                                    if line is not None and not line_switched:
-                                        # Rest this line and retry once on another IP with its own cookie jar (the
-                                        # session is rebuilt by the page itself: no homepage bootstrap). Never a burst.
-                                        line_switched = True
-                                        self._rest_line(line, f"HTTP {status}")
-                                        await asyncio.sleep(1.0)
-                                        client, line = await self._pick_client()
-                                        url = original_url
-                                        continue
-                                    if status == 429:
-                                        delay = response.headers.get("Retry-After", "")
-                                        retry_after = max(1, min(int(delay), 600)) if re.fullmatch(r"[0-9]{1,9}", delay) else 30
-                                        self._cooldown[base_url] = time.monotonic() + retry_after
-                                        raise VintedError("Vinted demande de ralentir.", code="rate_limited", status=503, retry_after=retry_after)
-                                    raise VintedError("Vinted refuse l’accès à la page publique.", code="upstream_access", status=503)
-                                if 500 <= status < 600:
-                                    break
-                                if status != 200 or "text/html" not in response.headers.get("content-type", "").lower():
-                                    raise VintedError("La réponse publique Vinted ne contient pas le HTML attendu.")
-                                body = bytearray()
-                                content_pos = -1
-                                early_stopped = False
-                                async for chunk in response.aiter_bytes():
-                                    prev_len = len(body)
-                                    body.extend(chunk)
-                                    if len(body) > 8_000_000:
-                                        raise VintedError("Page Vinted trop volumineuse.")
-                                    if stop_on_catalog_footer:
-                                        # On /catalog, filters, all 96 item cards and pagination sit in the
-                                        # first ~19% before <footer>; the remaining ~81% is React hydration JS.
-                                        # Safety guard: only cut on a <footer> that appears AFTER catalog content.
-                                        window_start = max(0, prev_len - 32)
-                                        window = body[window_start:]
-                                        if content_pos == -1:
-                                            for marker in (b"product-item-id-", b"search-empty-state"):
-                                                pos = window.find(marker)
-                                                if pos != -1:
-                                                    content_pos = window_start + pos
+                                    if status == 404 or status == 410:
+                                        raise VintedError("Annonce introuvable ou retirée." if path.startswith("/items/") else "Catalogue Vinted introuvable.",
+                                                          code="item_not_found" if path.startswith("/items/") else "upstream_format",
+                                                          status=404 if path.startswith("/items/") else 502)
+                                    if status in (401, 403, 429):
+                                        if line is None and status != 429 and self._enter_proxy_mode():
+                                            client, line = await self._pick_client()
+                                            if ctx is not None:
+                                                ctx["line"] = line
+                                            continue
+                                        if line is not None and not line_switched:
+                                            # Rest this line and retry once on another IP with its own cookie jar (the
+                                            # session is rebuilt by the page itself: no homepage bootstrap). Never a burst.
+                                            line_switched = True
+                                            self._rest_line(line, f"HTTP {status}")
+                                            await asyncio.sleep(1.0)
+                                            client, line = await self._pick_client()
+                                            if ctx is not None:
+                                                ctx["line"] = line
+                                            url = original_url
+                                            continue
+                                        if status == 429:
+                                            delay = response.headers.get("Retry-After", "")
+                                            retry_after = max(1, min(int(delay), 600)) if re.fullmatch(r"[0-9]{1,9}", delay) else 30
+                                            self._cooldown[base_url] = time.monotonic() + retry_after
+                                            raise VintedError("Vinted demande de ralentir.", code="rate_limited", status=503, retry_after=retry_after)
+                                        raise VintedError("Vinted refuse l’accès à la page publique.", code="upstream_access", status=503)
+                                    if 500 <= status < 600:
+                                        break
+                                    if status != 200 or "text/html" not in response.headers.get("content-type", "").lower():
+                                        raise VintedError("La réponse publique Vinted ne contient pas le HTML attendu.")
+                                    body = bytearray()
+                                    content_pos = -1
+                                    early_stopped = False
+                                    async for chunk in response.aiter_bytes():
+                                        prev_len = len(body)
+                                        body.extend(chunk)
+                                        if len(body) > 8_000_000:
+                                            raise VintedError("Page Vinted trop volumineuse.")
+                                        if stop_on_catalog_footer:
+                                            # On /catalog, filters, all 96 item cards and pagination sit in the
+                                            # first ~19% before <footer>; the remaining ~81% is React hydration JS.
+                                            # Safety guard: only cut on a <footer> that appears AFTER catalog content.
+                                            window_start = max(0, prev_len - 32)
+                                            window = body[window_start:]
+                                            if content_pos == -1:
+                                                for marker in (b"product-item-id-", b"search-empty-state"):
+                                                    pos = window.find(marker)
+                                                    if pos != -1:
+                                                        content_pos = window_start + pos
+                                                        break
+                                            if content_pos != -1:
+                                                footer_pos = window.find(b"<footer", max(0, content_pos - window_start))
+                                                if footer_pos != -1:
+                                                    early_stopped = True
                                                     break
-                                        if content_pos != -1:
-                                            footer_pos = window.find(b"<footer", max(0, content_pos - window_start))
-                                            if footer_pos != -1:
-                                                early_stopped = True
-                                                break
-                                self._traffic["requests"] += 1
-                                self._traffic["wire_bytes"] += response.num_bytes_downloaded
-                                if early_stopped:
-                                    self._traffic["early_stops"] += 1
-                                if not response.headers.get("content-encoding"):
-                                    self._traffic["uncompressed"] += 1
-                                    logger.warning("vinted: uncompressed response for %s (%d bytes)", url.path, response.num_bytes_downloaded)
-                                if line is not None:
-                                    elapsed = time.monotonic() - started
-                                    if elapsed > 6.0:
-                                        self._pool.rest(line, seconds=45.0)  # a slow IP: let others take over for a while
-                                    else:
-                                        self._pool.ok(line)
-                                return bytes(body), str(response.url)
-                            finally:
-                                log_traffic("vinted", self._traffic_kind(url.path), response.status_code,
-                                            response.num_bytes_downloaded, enc=response.headers.get("content-encoding"),
-                                            via=line_label(line), ms=(time.monotonic() - started) * 1000)
+                                    self._traffic["requests"] += 1
+                                    self._traffic["wire_bytes"] += response.num_bytes_downloaded
+                                    if early_stopped:
+                                        self._traffic["early_stops"] += 1
+                                    if not response.headers.get("content-encoding"):
+                                        self._traffic["uncompressed"] += 1
+                                        logger.warning("vinted: uncompressed response for %s (%d bytes)", url.path, response.num_bytes_downloaded)
+                                    if line is not None:
+                                        elapsed = time.monotonic() - started
+                                        if elapsed > 6.0:
+                                            self._pool.rest(line, seconds=45.0)  # a slow IP: let others take over for a while
+                                        else:
+                                            self._pool.ok(line)
+                                    return bytes(body), str(response.url)
+                                finally:
+                                    log_traffic("vinted", self._traffic_kind(url.path), response.status_code,
+                                                response.num_bytes_downloaded, enc=response.headers.get("content-encoding"),
+                                                via=line_label(line), ms=(time.monotonic() - started) * 1000)
+                        finally:
+                            self._inflight -= 1
                 else:
                     raise VintedError("Trop de redirections Vinted.")
             except httpx.TimeoutException:
@@ -346,6 +463,8 @@ class VintedClient:
                 await asyncio.sleep(0.25)
                 # Retry on a fresh line: the first one was slow or broken.
                 client, line = await self._pick_client()
+                if ctx is not None:
+                    ctx["line"] = line
                 url = original_url
                 attempt_started = time.monotonic()
         raise VintedError("Vinted est temporairement indisponible.", code="upstream_unavailable", status=503)
@@ -497,6 +616,7 @@ class VintedClient:
 
     async def search(self, **kwargs: Any) -> dict[str, Any]:
         include_delivery = bool(kwargs.pop("include_delivery", False))
+        fields = kwargs.pop("fields", None)
         domain = kwargs.get("domain")
         try:
             async with asyncio.timeout(self.settings.vinted_deadline):
@@ -506,10 +626,14 @@ class VintedClient:
             raise VintedError("Délai maximal de recherche Vinted dépassé.", code="upstream_timeout", status=504) from None
         if include_delivery:
             await self._add_delivery(result, domain)
+        if fields:
+            result["items"] = [_pick(item, fields) for item in result["items"]]
         return result
 
     MAX_CATALOG_PAGE = 10
     DELIVERY_LOOKUP_LIMIT = 10
+    MAX_BATCH_ITEMS = 20
+    BATCH_CONCURRENCY = 4
     FRESH_VARIANTS = ((("price_from", "0"),), (("price_to", "100000"),), (("price_from", "0"), ("price_to", "100000")))
 
     async def _add_delivery(self, result: dict[str, Any], domain: str | None) -> None:
@@ -720,18 +844,108 @@ class VintedClient:
             result["raw"] = parsed
         return result
 
-    async def item_by_url(self, url: str, **kwargs: Any) -> dict[str, Any]:
+    @staticmethod
+    def _parse_item_url(url: str) -> tuple[int, str, str] | None:
         try:
             link = urlsplit(url)
         except ValueError:
-            link = None
-        if link and link.scheme == "https" and link.netloc in {
+            return None
+        if link.scheme == "https" and link.netloc in {
             hostname for host in DOMAIN_HOSTS.values() for hostname in (host, host.removeprefix("www."))
         }:
             match = re.fullmatch(r"/items/([1-9][0-9]{0,17})(?:-[^/]{1,300})?/?", link.path)
             if match:
-                return await self.item(int(match[1]), domain=link.netloc, item_path=link.path.rstrip("/"), **kwargs)
+                return int(match[1]), link.netloc, link.path.rstrip("/")
+        return None
+
+    async def item_by_url(self, url: str, **kwargs: Any) -> dict[str, Any]:
+        parsed = self._parse_item_url(url)
+        if parsed is not None:
+            item_id, netloc, item_path = parsed
+            return await self.item(item_id, domain=netloc, item_path=item_path, **kwargs)
         raise VintedError("Utiliser un lien HTTPS vers une annonce Vinted (fr, de, it ou es).", code="invalid_item_url", status=422)
+
+    async def items(
+        self,
+        ids: str | Sequence[int | str],
+        *,
+        domain: str | None = None,
+        include_photo: bool = False,
+        include_seller: bool = False,
+        fields: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(ids, str):
+            raw_tokens = [part.strip() for part in ids.split(",") if part.strip()]
+        else:
+            raw_tokens = [str(part).strip() for part in ids if str(part).strip()]
+        if not raw_tokens:
+            raise VintedError("Fournir entre 1 et 20 identifiants numériques ou liens HTTPS d'annonces.", code="invalid_filter", status=422)
+        if len(raw_tokens) > self.MAX_BATCH_ITEMS:
+            raise VintedError(f"Maximum {self.MAX_BATCH_ITEMS} annonces par requête batch.", code="invalid_filter", status=422)
+        if domain is not None:
+            self._base_url(domain)
+
+        specs: list[tuple[str, int, str | None, str | None]] = []
+        seen: set[tuple[str, int]] = set()
+        for token in raw_tokens:
+            if re.fullmatch(r"[1-9][0-9]{0,17}", token):
+                item_id = int(token)
+                item_domain = domain
+                item_path = None
+                key = token
+            else:
+                parsed = self._parse_item_url(token)
+                if parsed is None:
+                    raise VintedError(
+                        "Identifiant ou lien d'annonce Vinted invalide : utiliser un ID numérique ou un lien HTTPS (fr, de, it ou es).",
+                        code="invalid_filter",
+                        status=422,
+                    )
+                item_id, item_domain, item_path = parsed
+                key = str(item_id)
+            dedupe_key = (self._base_url(item_domain), item_id)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            specs.append((key, item_id, item_domain, item_path))
+
+        sem = asyncio.Semaphore(self.BATCH_CONCURRENCY)
+
+        async def fetch_one(spec: tuple[str, int, str | None, str | None]):
+            key, item_id, item_domain, item_path = spec
+            async with sem:
+                try:
+                    data = await self.item(
+                        item_id,
+                        domain=item_domain,
+                        include_photo=include_photo,
+                        include_seller=include_seller,
+                        item_path=item_path,
+                    )
+                    return key, data["item"], data["observed_at"], None
+                except VintedError as exc:
+                    return key, None, None, {"code": exc.code, "error": str(exc)}
+
+        results = await asyncio.gather(*(fetch_one(spec) for spec in specs))
+        items_out: list[dict[str, Any]] = []
+        errors_out: dict[str, dict[str, str]] = {}
+        observed_times: list[str] = []
+        for key, item_data, obs, err in results:
+            if err is not None:
+                errors_out[key] = err
+            else:
+                items_out.append(_pick(item_data, fields))
+                if obs:
+                    observed_times.append(obs)
+        return {
+            "items": items_out,
+            "errors": errors_out,
+            "count": len(items_out),
+            "source": "item_page",
+            "observed_at": min(observed_times) if observed_times else datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+
+    batch_items = items
 
     def _parse_item_page(self, html: str, final_url: str) -> dict[str, Any]:
         structured = self._extract_product_json(html)
@@ -945,45 +1159,159 @@ class VintedClient:
         match = re.search(r">(Ajouté[^<]+)<", html)
         return html_lib.unescape(match.group(1)).strip() if match else None
 
-    async def price_stats(self, *, include_comparables: bool = False, pages: int = 1, **kwargs: Any) -> PriceStats:
-        if not 1 <= pages <= 3:
-            raise VintedError("pages doit être compris entre 1 et 3.", code="invalid_filter", status=422)
-        kwargs["per_page"] = min(int(kwargs.pop("per_page", 96) or 96), 96)
+    async def _fetch_domain_stats_pages(self, *, pages: int, **kwargs: Any) -> tuple[list[dict[str, Any]], list[str], int, list[str], dict[str, str] | None]:
         results = []
-        unique = {}
+        unique: dict[Any, dict[str, Any]] = {}
         total_rows = 0
-        try:
-            async with asyncio.timeout(self.settings.vinted_deadline):
-                for page in range(1, pages + 1):
-                    current = await self.search(page=page, **kwargs)
-                    results.append(current)
-                    total_rows += len(current["items"])
-                    for item in current["items"]:
-                        unique.setdefault(item["id"], item)
-                    if not current["pagination"]["has_next_page"]:
-                        break
-        except TimeoutError:
-            self._last_error = "upstream_timeout"
-            raise VintedError("Délai maximal de statistiques Vinted dépassé.", code="upstream_timeout", status=504) from None
+        for page in range(1, pages + 1):
+            current = await self.search(page=page, **kwargs)
+            results.append(current)
+            total_rows += len(current["items"])
+            for item in current["items"]:
+                unique.setdefault(item["id"], item)
+            if not current["pagination"]["has_next_page"]:
+                break
         observed = [page["observed_at"] for page in results]
-        result = {"items": list(unique.values()), "observed_at": min(observed)}
-        prices = [item["price"] for item in result["items"] if item.get("price") is not None]
-        quartiles = statistics.quantiles(prices, n=4, method="inclusive") if len(prices) >= 4 else None
         warnings = [
             (f"Page {page['pagination']['page']} : {message}" if pages > 1 else message)
             for page in results for message in page.get("warnings", [])
         ]
         if total_rows > len(unique):
             warnings.append(f"{total_rows - len(unique)} annonces en doublon entre les pages ont été retirées.")
+        return list(unique.values()), observed, len(results), warnings, results[0].get("resolved_filters")
+
+    async def price_stats(
+        self,
+        *,
+        include_comparables: bool = False,
+        pages: int = 1,
+        domains: str | None = None,
+        **kwargs: Any,
+    ) -> PriceStats:
+        if not 1 <= pages <= 3:
+            raise VintedError("pages doit être compris entre 1 et 3.", code="invalid_filter", status=422)
+        kwargs["per_page"] = min(int(kwargs.pop("per_page", 96) or 96), 96)
+        order = kwargs.get("order", "newest")
+
+        if domains is None:
+            try:
+                async with asyncio.timeout(self.settings.vinted_deadline):
+                    items_list, observed, pages_fetched, warnings, resolved_filters = await self._fetch_domain_stats_pages(
+                        pages=pages, **kwargs
+                    )
+            except TimeoutError:
+                self._last_error = "upstream_timeout"
+                raise VintedError("Délai maximal de statistiques Vinted dépassé.", code="upstream_timeout", status=504) from None
+            prices = [item["price"] for item in items_list if item.get("price") is not None]
+            quartiles = statistics.quantiles(prices, n=4, method="inclusive") if len(prices) >= 4 else None
+            if len(prices) < 10:
+                warnings.append("Moins de 10 prix : estimation fragile.")
+            if order in {"price_low", "price_low_to_high", "price_high", "price_high_to_low"}:
+                warnings.append("Échantillon trié par prix : la médiane ne représente pas l’ensemble des annonces.")
+            if kwargs.get("price_min") is not None or kwargs.get("price_max") is not None:
+                warnings.append("La fourchette de prix demandée limite les résultats de cette comparaison.")
+            sorted_items = sorted(items_list, key=lambda row: row["price"])
+            comparables = [sorted_items[i] for i in sorted({0, len(sorted_items) // 4, len(sorted_items) // 2, len(sorted_items) * 3 // 4, len(sorted_items) - 1})] if sorted_items and include_comparables else []
+            return PriceStats(
+                count=len(prices),
+                min=min(prices) if prices else None,
+                max=max(prices) if prices else None,
+                median=statistics.median(prices) if prices else None,
+                q1=round(quartiles[0], 2) if quartiles else None,
+                q3=round(quartiles[2], 2) if quartiles else None,
+                currency="EUR" if prices else None,
+                sample_size=len(items_list),
+                order=order,
+                observed_at=min(observed),
+                observed_until=max(observed) if len(observed) > 1 else None,
+                pages_requested=pages,
+                pages_fetched=pages_fetched,
+                comparables=comparables,
+                warnings=warnings,
+                resolved_filters=resolved_filters,
+            )
+
+        raw_domains = [part.strip() for part in domains.split(",") if part.strip()]
+        if not raw_domains:
+            raise VintedError("Fournir entre 1 et 5 domaines Vinted séparés par des virgules.", code="invalid_domain", status=422)
+        if len(raw_domains) > 5:
+            raise VintedError("Maximum 5 domaines Vinted par comparaison.", code="invalid_domain", status=422)
+        domain_keys: list[str] = []
+        for part in raw_domains:
+            key = self._domain_key(part)
+            if key not in domain_keys:
+                domain_keys.append(key)
+
+        kwargs.pop("domain", None)
+
+        async def fetch_domain(dom: str):
+            try:
+                data = await self._fetch_domain_stats_pages(pages=pages, domain=dom, **kwargs)
+                return dom, data, None
+            except VintedError as exc:
+                if exc.status < 500:
+                    raise
+                return dom, None, exc
+
+        try:
+            async with asyncio.timeout(self.settings.vinted_deadline):
+                domain_results = await asyncio.gather(*(fetch_domain(dom) for dom in domain_keys))
+        except TimeoutError:
+            self._last_error = "upstream_timeout"
+            raise VintedError("Délai maximal de statistiques Vinted dépassé.", code="upstream_timeout", status=504) from None
+
+        if all(err is not None for _, _, err in domain_results):
+            raise domain_results[0][2]
+
+        by_domain: dict[str, DomainPriceStats] = {}
+        unique_all: dict[Any, dict[str, Any]] = {}
+        total_across = 0
+        all_observed: list[str] = []
+        total_pages_fetched = 0
+        warnings = []
+        resolved_filters = None
+
+        for dom, data, err in domain_results:
+            if err is not None:
+                by_domain[dom] = DomainPriceStats(count=0, error=str(err))
+                warnings.append(f"[{dom}] {err}")
+                continue
+            dom_items, dom_observed, dom_pages, dom_warnings, dom_resolved = data
+            all_observed.extend(dom_observed)
+            total_pages_fetched += dom_pages
+            if resolved_filters is None and dom_resolved is not None:
+                resolved_filters = dom_resolved
+            for message in dom_warnings:
+                warnings.append(f"[{dom}] {message}")
+            dom_prices = [item["price"] for item in dom_items if item.get("price") is not None]
+            dom_q = statistics.quantiles(dom_prices, n=4, method="inclusive") if len(dom_prices) >= 4 else None
+            dom_currency = next((item.get("currency") for item in dom_items if item.get("currency")), "EUR" if dom_prices else None)
+            by_domain[dom] = DomainPriceStats(
+                count=len(dom_prices),
+                min=min(dom_prices) if dom_prices else None,
+                p25=round(dom_q[0], 2) if dom_q else None,
+                median=statistics.median(dom_prices) if dom_prices else None,
+                p75=round(dom_q[2], 2) if dom_q else None,
+                max=max(dom_prices) if dom_prices else None,
+                currency=dom_currency,
+            )
+            total_across += len(dom_items)
+            for item in dom_items:
+                unique_all.setdefault(item["id"], item)
+
+        agg_items = list(unique_all.values())
+        prices = [item["price"] for item in agg_items if item.get("price") is not None]
+        quartiles = statistics.quantiles(prices, n=4, method="inclusive") if len(prices) >= 4 else None
+        if total_across > len(unique_all):
+            warnings.append(f"{total_across - len(unique_all)} annonces en doublon entre les marchés ont été retirées.")
         if len(prices) < 10:
             warnings.append("Moins de 10 prix : estimation fragile.")
-        order = kwargs.get("order", "newest")
         if order in {"price_low", "price_low_to_high", "price_high", "price_high_to_low"}:
             warnings.append("Échantillon trié par prix : la médiane ne représente pas l’ensemble des annonces.")
         if kwargs.get("price_min") is not None or kwargs.get("price_max") is not None:
             warnings.append("La fourchette de prix demandée limite les résultats de cette comparaison.")
-        items = sorted(result["items"], key=lambda row: row["price"])
-        comparables = [items[i] for i in sorted({0, len(items) // 4, len(items) // 2, len(items) * 3 // 4, len(items) - 1})] if items and include_comparables else []
+        sorted_items = sorted(agg_items, key=lambda row: row["price"])
+        comparables = [sorted_items[i] for i in sorted({0, len(sorted_items) // 4, len(sorted_items) // 2, len(sorted_items) * 3 // 4, len(sorted_items) - 1})] if sorted_items and include_comparables else []
         return PriceStats(
             count=len(prices),
             min=min(prices) if prices else None,
@@ -992,15 +1320,16 @@ class VintedClient:
             q1=round(quartiles[0], 2) if quartiles else None,
             q3=round(quartiles[2], 2) if quartiles else None,
             currency="EUR" if prices else None,
-            sample_size=len(result["items"]),
+            sample_size=len(agg_items),
             order=order,
-            observed_at=result["observed_at"],
-            observed_until=max(observed) if len(results) > 1 else None,
+            observed_at=min(all_observed),
+            observed_until=max(all_observed) if len(all_observed) > 1 else None,
             pages_requested=pages,
-            pages_fetched=len(results),
+            pages_fetched=total_pages_fetched,
             comparables=comparables,
             warnings=warnings,
-            resolved_filters=results[0].get("resolved_filters"),
+            resolved_filters=resolved_filters,
+            by_domain=by_domain,
         )
 
     @staticmethod

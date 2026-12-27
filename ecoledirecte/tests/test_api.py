@@ -30,7 +30,17 @@ def api(settings, manager, monkeypatch):
 
 @pytest.mark.parametrize(
     "path",
-    ["/ready", "/status", "/mfa", "/schedule", "/homework", "/grades", "/messages"],
+    [
+        "/ready",
+        "/status",
+        "/mfa",
+        "/schedule",
+        "/homework",
+        "/grades",
+        "/messages",
+        "/summary",
+        "/messages/7/attachments/1",
+    ],
 )
 def test_protected_routes_never_access_upstream_without_a_key(api, path):
     client, manager = api
@@ -41,7 +51,10 @@ def test_protected_routes_never_access_upstream_without_a_key(api, path):
 def test_health_is_public_and_does_not_start_a_login(api):
     client, manager = api
     response = client.get("/health", headers={"X-API-Key": ""})
-    assert response.json() == {"ok": True, "data": {"status": "up"}}
+    body = response.json()
+    assert body["ok"] is True
+    assert body["data"]["status"] == "up"
+    assert body["data"]["cache"] == {"entries": 0, "hits": 0, "ttl_s": 120.0}
     manager.request.assert_not_awaited()
 
 
@@ -282,6 +295,8 @@ def test_openapi_exposes_standard_api_key_auth(api):
         "/grades",
         "/messages",
         "/messages/7",
+        "/messages/7/attachments/1",
+        "/summary",
     ],
 )
 def test_unknown_query_parameters_are_rejected_before_upstream_access(api, path):
@@ -495,3 +510,427 @@ def test_message_detail_checks_that_upstream_returned_the_requested_message(api)
     client, manager = api
     manager.request.return_value = {"data": {"id": 8, "content": "Wrong message"}}
     assert client.get("/messages/7").status_code == 502
+
+
+# ----------------------------------------------------------- TTL cache & fresh
+
+
+def test_ttl_cache_hits_and_fresh_bypass_and_health_stats(api, monkeypatch):
+    client, manager = api
+    now = [100.0]
+    monkeypatch.setattr(main.response_cache, "_clock", lambda: now[0])
+
+    manager.request.return_value = {
+        "data": [
+            {
+                "id": 1,
+                "matiere": "Maths",
+                "start_date": "2026-01-01 08:00",
+                "end_date": "2026-01-01 09:00",
+            }
+        ]
+    }
+    first = client.get("/schedule?start_date=2026-01-01&end_date=2026-01-02").json()
+    second = client.get("/schedule?start_date=2026-01-01&end_date=2026-01-02").json()
+    assert first == second
+    assert manager.request.await_count == 1
+
+    health = client.get("/health", headers={"X-API-Key": ""}).json()["data"]["cache"]
+    assert health == {"entries": 1, "hits": 1, "ttl_s": 120.0}
+
+    # fresh=true bypasses cache and updates the cached entry.
+    manager.request.return_value = {
+        "data": [
+            {
+                "id": 2,
+                "matiere": "Physique",
+                "start_date": "2026-01-01 10:00",
+                "end_date": "2026-01-01 11:00",
+            }
+        ]
+    }
+    refreshed = client.get(
+        "/schedule?start_date=2026-01-01&end_date=2026-01-02&fresh=true"
+    ).json()
+    assert refreshed["data"][0]["subject"] == "Physique"
+    assert manager.request.await_count == 2
+
+    # Subsequent non-fresh call sees refreshed value from cache.
+    cached_after_refresh = client.get(
+        "/schedule?start_date=2026-01-01&end_date=2026-01-02"
+    ).json()
+    assert cached_after_refresh["data"][0]["subject"] == "Physique"
+    assert manager.request.await_count == 2
+
+    # After TTL expires, upstream is called again.
+    now[0] += 121.0
+    client.get("/schedule?start_date=2026-01-01&end_date=2026-01-02")
+    assert manager.request.await_count == 3
+
+
+def test_ttl_cache_covers_grades_homework_messages_and_message_detail(api):
+    client, manager = api
+
+    async def request(method, **params):
+        if method == "get_grades_evaluations":
+            return {"data": {"periodes": [], "notes": []}}
+        if method == "get_homeworks":
+            return {"data": {"2026-11-16": [{"idDevoir": 1, "matiere": "Maths"}]}}
+        if method == "get_messages":
+            return {"data": {"messages": {"received": []}}}
+        if method == "get_message":
+            return {
+                "data": {
+                    "id": 7,
+                    "content": "hello",
+                    "subject": "Hi",
+                    "from": {"nom": "Prof"},
+                }
+            }
+        return {"data": {}}
+
+    manager.request.side_effect = request
+    year = main.current_school_year()
+
+    assert client.get("/grades").status_code == 200
+    assert client.get(f"/grades?annee_scolaire={year}").status_code == 200
+    assert client.get("/homework?with_content=false").status_code == 200
+    assert client.get("/homework?with_content=false").status_code == 200
+    assert client.get("/messages").status_code == 200
+    assert client.get("/messages").status_code == 200
+    assert client.get("/messages/7").status_code == 200
+    assert client.get("/messages/7").status_code == 200
+    # 4 distinct endpoints -> only 4 upstream calls despite 8 HTTP requests.
+    assert manager.request.await_count == 4
+
+    health = client.get("/health", headers={"X-API-Key": ""}).json()["data"]["cache"]
+    assert health["entries"] == 4
+    assert health["hits"] == 4
+
+
+def test_partial_homework_warning_is_not_cached(api):
+    client, manager = api
+    manager.request.side_effect = [
+        {"data": {"2026-11-16": [{"idDevoir": 7, "matiere": "Maths"}]}},
+        EDSessionError("detail unavailable"),
+        {"data": {"2026-11-16": [{"idDevoir": 7, "matiere": "Maths"}]}},
+        {
+            "data": {
+                "matieres": [
+                    {"nomProf": "Prof", "aFaire": {"idDevoir": 7, "contenu": "Ex 1"}}
+                ]
+            }
+        },
+    ]
+    first = client.get("/homework").json()
+    assert first.get("warnings")
+    second = client.get("/homework").json()
+    assert not second.get("warnings")
+    assert second["data"]["2026-11-16"][0]["content"] == "Ex 1"
+
+
+# -------------------------------------------------------------------- /summary
+
+
+def test_summary_aggregates_all_sections(api):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    client, manager = api
+    today = datetime.now(ZoneInfo("Europe/Paris")).date()
+    tomorrow = today + timedelta(days=1)
+    in_3_days = today + timedelta(days=3)
+    in_20_days = today + timedelta(days=20)
+
+    async def request(method, **params):
+        if method == "get_lessons":
+            return {
+                "data": [
+                    {
+                        "id": 1,
+                        "matiere": "Maths",
+                        "start_date": f"{today.isoformat()} 08:00",
+                        "end_date": f"{today.isoformat()} 09:00",
+                    },
+                    {
+                        "id": 2,
+                        "matiere": "Histoire",
+                        "start_date": f"{tomorrow.isoformat()} 10:00",
+                        "end_date": f"{tomorrow.isoformat()} 11:00",
+                    },
+                ]
+            }
+        if method == "get_homeworks":
+            return {
+                "data": {
+                    in_3_days.isoformat(): [
+                        {"idDevoir": 11, "matiere": "Maths", "effectue": False},
+                        {"idDevoir": 12, "matiere": "Français", "effectue": True},
+                    ],
+                    in_20_days.isoformat(): [
+                        {"idDevoir": 13, "matiere": "SVT", "effectue": False}
+                    ],
+                }
+            }
+        if method == "get_homeworks_by_date":
+            return {
+                "data": {
+                    "matieres": [
+                        {
+                            "nomProf": "M. Dupont",
+                            "aFaire": {"idDevoir": 11, "contenu": "Ex 4"},
+                        }
+                    ]
+                }
+            }
+        if method == "get_grades_evaluations":
+            return {
+                "data": {
+                    "parametrage": {
+                        "affichageMoyenne": True,
+                        "moyenneGenerale": True,
+                        "moyenneUniquementPeriodeCloture": False,
+                        "moyennePeriodeReleve": True,
+                        "moyenneEleve": True,
+                        "moyenneEleveDansMoyenne": True,
+                        "moyenneClasse": True,
+                        "moyenneSur": "20",
+                    },
+                    "periodes": [
+                        {
+                            "idPeriode": "A001",
+                            "codePeriode": "A001",
+                            "periode": "Trimestre 1",
+                            "annuel": False,
+                            "dateDebut": "2020-09-01",
+                            "dateFin": "2020-12-20",
+                            "ensembleMatieres": {
+                                "moyenneGenerale": "15,5",
+                                "moyenneClasse": "13,0",
+                                "disciplines": [],
+                            },
+                        }
+                    ],
+                    "notes": [
+                        {
+                            "id": i,
+                            "date": f"2026-01-{i:02d}",
+                            "libelleMatiere": "Maths",
+                            "codeMatiere": "MAT",
+                            "codePeriode": "A001",
+                            "devoir": f"DS {i}",
+                            "valeur": "16",
+                            "noteSur": "20",
+                            "coef": "1",
+                        }
+                        for i in range(1, 13)
+                    ],
+                }
+            }
+        if method == "get_messages":
+            return {
+                "data": {
+                    "messages": {
+                        "received": [
+                            {
+                                "id": 101,
+                                "date": "2026-01-10",
+                                "subject": "Urgent",
+                                "read": False,
+                                "from": {"prenom": "Jean", "nom": "Martin"},
+                            },
+                            {
+                                "id": 102,
+                                "date": "2026-01-09",
+                                "subject": "Lu",
+                                "read": True,
+                                "from": {"prenom": "Anne", "nom": "Durand"},
+                            },
+                        ]
+                    }
+                }
+            }
+        return {"data": {}}
+
+    manager.request.side_effect = request
+    response = client.get("/summary?days=7")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    data = body["data"]
+    assert data["errors"] == {}
+    assert data["days"] == 7
+    assert [l["subject"] for l in data["schedule"]["today"]["lessons"]] == ["Maths"]
+    assert [l["subject"] for l in data["schedule"]["tomorrow"]["lessons"]] == [
+        "Histoire"
+    ]
+    assert in_3_days.isoformat() in data["homework"]["items_by_date"]
+    assert in_20_days.isoformat() not in data["homework"]["items_by_date"]
+    assert data["homework"]["count"] == 2
+    assert data["homework"]["pending_count"] == 1
+    assert len(data["grades"]["recent"]) == 10
+    assert data["grades"]["recent"][0]["id"] == 12
+    assert data["grades"]["latest_period"]["code"] == "A001"
+    assert data["messages"]["total_count"] == 2
+    assert data["messages"]["unread_count"] == 1
+    assert data["messages"]["unread_preview"][0]["subject"] == "Urgent"
+
+
+def test_summary_handles_partial_section_failures_gracefully(api):
+    client, manager = api
+
+    async def request(method, **params):
+        if method == "get_lessons":
+            return {"data": []}
+        if method == "get_homeworks":
+            return {"data": {}}
+        if method == "get_grades_evaluations":
+            raise EDSessionError("grades upstream error")
+        if method == "get_messages":
+            return {"data": {"messages": {"received": []}}}
+        return {"data": {}}
+
+    manager.request.side_effect = request
+    response = client.get("/summary")
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["schedule"] is not None
+    assert data["homework"] is not None
+    assert data["messages"] is not None
+    assert data["grades"] is None
+    assert "grades" in data["errors"]
+    assert "grades upstream error" in data["errors"]["grades"]
+
+
+def test_summary_surfaces_mfa_required_and_validates_days(api):
+    client, manager = api
+    assert client.get("/summary?days=0").status_code == 422
+    assert client.get("/summary?days=15").status_code == 422
+    manager.request.assert_not_awaited()
+
+    manager.request.side_effect = MfaRequired()
+    response = client.get("/summary")
+    assert response.status_code == 401
+    assert response.json()["error"] == "MFA_REQUIRED"
+
+
+# ----------------------------------------------------------------- attachments
+
+
+def test_message_and_homework_surface_attachment_metadata(api):
+    client, manager = api
+
+    async def request(method, **params):
+        if method == "get_message":
+            return {
+                "data": {
+                    "id": 7,
+                    "content": "Voir PJ",
+                    "subject": "Circulaire",
+                    "read": True,
+                    "from": {"nom": "Vie Scolaire"},
+                    "files": [
+                        {
+                            "id": 501,
+                            "libelle": "circulaire.pdf",
+                            "type": "PIECE_JOINTE",
+                            "taille": 4096,
+                        }
+                    ],
+                }
+            }
+        if method == "get_homeworks_by_date":
+            return {
+                "data": {
+                    "matieres": [
+                        {
+                            "matiere": "SVT",
+                            "aFaire": {
+                                "idDevoir": 21,
+                                "contenu": "Lire le document",
+                                "documents": [
+                                    {
+                                        "id": 88,
+                                        "libelle": "schema.png",
+                                        "taille": 1024,
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            }
+        return {"data": {}}
+
+    manager.request.side_effect = request
+    msg = client.get("/messages/7").json()["data"]
+    assert msg["has_files"] is True
+    assert msg["attachments"] == [
+        {
+            "id": 501,
+            "name": "circulaire.pdf",
+            "type": "PIECE_JOINTE",
+            "size": 4096,
+        }
+    ]
+
+    hw = client.get("/homework?date=2026-11-16").json()["data"]["2026-11-16"][0]
+    assert hw["attachments"] == [
+        {"id": 88, "name": "schema.png", "type": "FICHIER_CDT", "size": 1024}
+    ]
+
+
+def test_download_message_attachment_returns_bytes_and_headers(api):
+    client, manager = api
+
+    async def request(method, **params):
+        if method == "get_message":
+            return {
+                "data": {
+                    "id": 7,
+                    "content": "PJ",
+                    "subject": "Doc",
+                    "from": {"nom": "Prof"},
+                    "files": [
+                        {
+                            "id": 501,
+                            "libelle": "cours.pdf",
+                            "type": "PIECE_JOINTE",
+                        }
+                    ],
+                }
+            }
+        if method == "download_file":
+            assert params == {"file_id": 501, "file_type": "PIECE_JOINTE"}
+            return {
+                "code": 200,
+                "data": {
+                    "content": b"%PDF-1.4\nhello",
+                    "content_type": "application/octet-stream",
+                },
+            }
+        return {"data": {}}
+
+    manager.request.side_effect = request
+    response = client.get("/messages/7/attachments/501")
+    assert response.status_code == 200
+    assert response.content == b"%PDF-1.4\nhello"
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["content-disposition"] == 'attachment; filename="cours.pdf"'
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_download_missing_attachment_returns_404_without_downloading(api):
+    client, manager = api
+    manager.request.return_value = {
+        "data": {
+            "id": 7,
+            "content": "PJ",
+            "subject": "Doc",
+            "from": {"nom": "Prof"},
+            "files": [{"id": 501, "libelle": "cours.pdf"}],
+        }
+    }
+    response = client.get("/messages/7/attachments/999")
+    assert response.status_code == 404
+    assert manager.request.await_count == 1

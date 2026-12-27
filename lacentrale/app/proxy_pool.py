@@ -10,6 +10,7 @@ Each line is one sticky residential session (one exit IP for ~30 min). The pool:
 from __future__ import annotations
 
 import random
+import re
 import threading
 import time
 from pathlib import Path
@@ -51,7 +52,10 @@ def line_label(url: str | None) -> str:
     if not url:
         return "direct"
     if "session-" in url:
-        return "session-" + url.rsplit("session-", 1)[1].split("@", 1)[0].split(":", 1)[0][-6:]
+        tail = url.rsplit("session-", 1)[1]
+        token = re.split(r"[-:@/]", tail, maxsplit=1)[0]
+        if token:
+            return f"session-{token}"
     return url.rsplit("@", 1)[-1]
 
 
@@ -86,18 +90,23 @@ class ProxyPool:
     def __len__(self) -> int:
         return len(self.lines)
 
-    def acquire(self) -> tuple[str | None, float]:
+    def acquire(self, *, exclude: str | None = None) -> tuple[str | None, float]:
         """Return (line, seconds to wait before using it). The slot is reserved immediately."""
         if not self.lines:
             return None, 0.0
         with self._lock:
             now = time.monotonic()
-            awake = [line for line in self.lines if self._rest_until.get(line, 0.0) <= now]
+            candidates = (
+                [line for line in self.lines if line != exclude]
+                if exclude and len(self.lines) > 1
+                else self.lines
+            )
+            awake = [line for line in candidates if self._rest_until.get(line, 0.0) <= now]
             if awake:
                 choice = min(awake, key=lambda line: (self._next_ok[line], random.random()))
                 start = max(now, self._next_ok[choice])
             else:
-                choice = min(self.lines, key=lambda line: self._rest_until.get(line, 0.0))
+                choice = min(candidates, key=lambda line: self._rest_until.get(line, 0.0))
                 start = now
             if start - now > self.max_wait:
                 start = now + self.max_wait

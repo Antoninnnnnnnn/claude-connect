@@ -17,6 +17,7 @@ Thread-safe; it never sleeps itself (callers sleep, sync or async).
 from __future__ import annotations
 
 import random
+import re
 import threading
 import time
 from pathlib import Path
@@ -58,7 +59,10 @@ def line_label(url: str | None) -> str:
     if not url:
         return "direct"
     if "session-" in url:
-        return "session-" + url.rsplit("session-", 1)[1].split("@", 1)[0].split(":", 1)[0][-6:]
+        after = url.rsplit("session-", 1)[1]
+        token = re.split(r"[-:@_]", after, maxsplit=1)[0]
+        if token:
+            return "session-" + token[-6:]
     return url.rsplit("@", 1)[-1]
 
 

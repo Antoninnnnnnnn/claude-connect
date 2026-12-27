@@ -42,6 +42,10 @@ class PriceStats(BaseModel):
     min: float | None = None
     max: float | None = None
     median: float | None = None
+    mean: float | None = None
+    p25: float | None = None
+    p75: float | None = None
+    total: int | None = None
     currency: str | None = "EUR"
     sample_size: int
     failures: list[str] = Field(default_factory=list)

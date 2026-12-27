@@ -10,3 +10,4 @@ httpx==0.28.1
 # Scrapes the watch page and the innertube player API: YouTube changes break it
 # without warning. Re-run the live canary (tests_live) before bumping, and after.
 youtube-transcript-api==1.2.4
+mcp>=1.9,<2

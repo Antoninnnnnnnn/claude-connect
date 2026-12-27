@@ -1,16 +1,19 @@
+import ipaddress
 import json
 import logging
 import math
 import os
+import queue
 import random
 import re
+import socket
 import statistics
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 from curl_cffi import requests
 
@@ -474,6 +477,7 @@ class CentraleClient:
             "line_switches": 0,
             "cache_hits": 0,
             "batch_listing_calls": 0,
+            "hedged": 0,
         }
         self._direct_blocked_until: dict[str, float] = {}
         self._www_cookies: dict[str, str] = {}
@@ -483,12 +487,16 @@ class CentraleClient:
         self._raw_item_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._html_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._metadata_cache: tuple[float, dict[str, Any]] | None = None
+        self._options_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._makes_models_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._dns_cache: dict[str, tuple[str, float]] = {}
         self._distance_buckets: dict[int, str] | None = None
         self._recherche_session: requests.Session | None = None
         # Per-proxy-line warm cookie-less sessions: [session, created_at, in_flight]
         self._recherche_sessions: dict[str | None, list[Any]] = {}
         self._listing_js_url: str | None = None
         self._upstream_api_key_cached: str | None = None
+        self._prefetch_thread: threading.Thread | None = None
         self._prime_cache: tuple[str, float] | None = None
         self._www_fetcher = WwwFetcher(
             settings,
@@ -498,7 +506,30 @@ class CentraleClient:
 
     def bootstrap(self) -> None:
         if self.settings.centrale_upstream_api_key:
-            self._upstream_api_key_cached = self.settings.centrale_upstream_api_key
+            with self._lock:
+                self._upstream_api_key_cached = self.settings.centrale_upstream_api_key
+            return
+        if not self.settings.centrale_prefetch_key_on_start:
+            return
+        with self._lock:
+            if self._upstream_api_key_cached or (
+                self._prefetch_thread is not None and self._prefetch_thread.is_alive()
+            ):
+                return
+
+            def _prefetch() -> None:
+                try:
+                    self._resolve_upstream_api_key()
+                except Exception as exc:
+                    logger.warning("Background upstream API key prefetch failed: %s", exc)
+
+            thread = threading.Thread(
+                target=_prefetch,
+                name="lacentrale-key-prefetch",
+                daemon=True,
+            )
+            self._prefetch_thread = thread
+            thread.start()
 
     def max_fetchable_limit(self) -> int:
         return self.settings.max_fetchable_limit()
@@ -550,7 +581,7 @@ class CentraleClient:
         effective_distance = distance_bucket if distance_bucket is not None else distance_km
         max_limit = self.max_fetchable_limit()
         limit = max(1, min(limit, max_limit))
-        pages_to_fetch = max(1, min(math.ceil(limit / PAGE_SIZE), self.settings.centrale_max_pages_per_search))
+        max_pages = max(1, int(self.settings.centrale_max_pages_per_search))
 
         filter_kwargs = self._search_filter_kwargs(
             make=make,
@@ -591,7 +622,10 @@ class CentraleClient:
         metadata: dict[str, Any] = {}
         source = "unknown"
 
-        for page_number in range(page, page + pages_to_fetch):
+        for offset in range(max_pages):
+            if len(hits) >= limit:
+                break
+            page_number = page + offset
             try:
                 page_hits, page_meta, page_source = self._fetch_page_hits(
                     page=page_number,
@@ -602,6 +636,8 @@ class CentraleClient:
                 source = page_source
                 if not metadata:
                     metadata = page_meta
+                if not page_hits:
+                    break
                 total_raw = metadata.get("total")
                 if total_raw is not None:
                     try:
@@ -609,6 +645,8 @@ class CentraleClient:
                             break
                     except (TypeError, ValueError):
                         pass
+                if len(hits) >= limit:
+                    break
             except Exception as exc:
                 failures.append(f"page {page_number}: {exc}")
                 if page_number == page and not hits:
@@ -865,6 +903,311 @@ class CentraleClient:
             self._metadata_cache = (time.monotonic(), {"_cache_key": cache_key, "payload": payload})
         return {**static, **payload}
 
+    def options(
+        self,
+        *,
+        query: str | None = None,
+        make: str | None = None,
+        model: str | None = None,
+        version: str | None = None,
+        price_max: float | None = None,
+        energy: str | None = None,
+        families: str | None = None,
+    ) -> dict[str, Any]:
+        clean_query = query.strip() if query and query.strip() else None
+        filter_kwargs = self._normalize_filter_kwargs(
+            {
+                "make": make,
+                "model": model,
+                "version": version,
+                "price_max": price_max,
+                "energy": energy,
+                "families": families,
+            }
+        )
+        has_scope_filters = any(
+            value is not None for value in (make, model, version, price_max, energy)
+        )
+        cache_key = urlencode(
+            sorted(
+                [
+                    ("q", (clean_query or "").lower()),
+                    *self._api_params(**filter_kwargs).items(),
+                ]
+            )
+        )
+        ttl = max(0.0, float(self.settings.centrale_metadata_cache_ttl))
+        now = time.monotonic()
+        with self._lock:
+            cached = self._options_cache.get(cache_key)
+            if cached and ttl > 0 and now - cached[0] <= ttl:
+                self._traffic["cache_hits"] += 1
+                return dict(cached[1])
+
+        items: list[dict[str, Any]] = []
+        top_options: list[dict[str, Any]] | None = None
+        total: int | None = None
+
+        if clean_query and len(clean_query) >= 2:
+            encoded = quote(clean_query[:25], safe="")
+            response = self._recherche_get(
+                f"{RECHERCHE_HOST}/v5/options/{encoded}",
+                prime_query=None,
+                direct_first=True,
+                kind="options",
+            )
+            if response.status_code >= 400:
+                raise CentraleError(f"options API HTTP {response.status_code}")
+            body = self._json_body(response)
+            raw_options: list[Any] = []
+            if isinstance(body, dict):
+                candidate = (
+                    body.get("autocompleteOptions")
+                    if isinstance(body.get("autocompleteOptions"), list)
+                    else body.get("options")
+                    if isinstance(body.get("options"), list)
+                    else body.get("items")
+                    if isinstance(body.get("items"), list)
+                    else []
+                )
+                raw_options = list(candidate)
+            elif isinstance(body, list):
+                raw_options = list(body)
+
+            for entry in raw_options:
+                if isinstance(entry, str) and entry.strip():
+                    val = entry.strip()
+                    items.append({"code": val, "label": val})
+                elif isinstance(entry, dict):
+                    code = entry.get("code") or entry.get("key") or entry.get("id") or entry.get("label")
+                    label = entry.get("label") or entry.get("name") or entry.get("key") or entry.get("code")
+                    if code is not None:
+                        row: dict[str, Any] = {"code": str(code), "label": str(label or code)}
+                        if entry.get("count") is not None:
+                            row["count"] = entry["count"]
+                        items.append(row)
+
+            if has_scope_filters:
+                top_options, total = self._fetch_top_options(filter_kwargs)
+        else:
+            top_options, total = self._fetch_top_options(filter_kwargs)
+            if clean_query:
+                needle = clean_query.lower()
+                items = [
+                    opt
+                    for opt in top_options
+                    if needle in opt["code"].lower() or needle in opt["label"].lower()
+                ]
+            else:
+                items = list(top_options)
+
+        payload: dict[str, Any] = {
+            "options": items,
+            "count": len(items),
+        }
+        if clean_query:
+            payload["query"] = clean_query
+        if top_options is not None:
+            payload["top_options"] = top_options
+        if total is not None:
+            payload["total"] = total
+
+        if ttl > 0:
+            with self._lock:
+                if len(self._options_cache) >= 256 and cache_key not in self._options_cache:
+                    oldest = min(self._options_cache, key=lambda k: self._options_cache[k][0])
+                    self._options_cache.pop(oldest, None)
+                self._options_cache[cache_key] = (time.monotonic(), payload)
+        return dict(payload)
+
+    def _fetch_top_options(self, filter_kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], int | None]:
+        agg_query = self._api_params(**filter_kwargs)
+        agg_query["aggregations"] = "TOP_OPTIONS"
+        try:
+            response = self._recherche_get(
+                f"{RECHERCHE_HOST}/v5/aggregations?{urlencode(agg_query)}",
+                prime_query=None,
+                direct_first=True,
+                kind="options",
+            )
+            if response.status_code >= 400:
+                return [], None
+            body = self._json_body(response)
+        except Exception as exc:
+            logger.warning("TOP_OPTIONS aggregation failed: %s", exc)
+            return [], None
+
+        if not isinstance(body, dict):
+            return [], None
+        aggs = body.get("aggs") if isinstance(body.get("aggs"), dict) else {}
+        buckets = aggs.get("vehicle.topOptions") or aggs.get("TOP_OPTIONS") or []
+        results: list[dict[str, Any]] = []
+        if isinstance(buckets, list):
+            for entry in buckets:
+                if not isinstance(entry, dict) or not entry.get("key"):
+                    continue
+                code = str(entry["key"]).strip()
+                row: dict[str, Any] = {
+                    "code": code,
+                    "label": code.replace("_", " ").capitalize(),
+                }
+                if entry.get("count") is not None:
+                    row["count"] = entry["count"]
+                results.append(row)
+        total = body.get("total")
+        return results, int(total) if isinstance(total, (int, float)) else None
+
+    def makes_models(
+        self,
+        *,
+        query: str | None = None,
+        make: str | None = None,
+        families: str | None = None,
+    ) -> dict[str, Any]:
+        clean_query = query.strip() if query and query.strip() else None
+        clean_make = make.strip().upper() if make and make.strip() else None
+        clean_families = families.strip() if families and families.strip() else "AUTO,UTILITY"
+        ttl = max(0.0, float(self.settings.centrale_metadata_cache_ttl))
+        now = time.monotonic()
+
+        scoped_key = f"{clean_make or '*'}|{clean_families}"
+        global_key = f"*|{clean_families}"
+        raw_data: dict[str, Any] | None = None
+
+        with self._lock:
+            if ttl > 0:
+                cached = self._makes_models_cache.get(scoped_key)
+                if cached and now - cached[0] <= ttl:
+                    self._traffic["cache_hits"] += 1
+                    raw_data = cached[1]
+                elif clean_make:
+                    global_cached = self._makes_models_cache.get(global_key)
+                    if global_cached and now - global_cached[0] <= ttl:
+                        self._traffic["cache_hits"] += 1
+                        raw_data = global_cached[1]
+
+        if raw_data is None:
+            raw_data = self._fetch_makes_models_raw(make=clean_make, families=clean_families)
+            if ttl > 0:
+                with self._lock:
+                    if len(self._makes_models_cache) >= 128 and scoped_key not in self._makes_models_cache:
+                        oldest = min(self._makes_models_cache, key=lambda k: self._makes_models_cache[k][0])
+                        self._makes_models_cache.pop(oldest, None)
+                    self._makes_models_cache[scoped_key] = (time.monotonic(), raw_data)
+
+        makes_list = raw_data.get("makes") or []
+        filtered: list[dict[str, Any]] = []
+        needle = clean_query.lower() if clean_query else None
+
+        for entry in makes_list:
+            make_name = str(entry.get("make") or "")
+            if clean_make and make_name.upper() != clean_make:
+                continue
+            models = entry.get("models") or []
+            if needle:
+                make_matches = needle in make_name.lower()
+                matching_models = [
+                    m
+                    for m in models
+                    if needle in str(m.get("model") or "").lower()
+                    or needle in f"{make_name} {m.get('model') or ''}".lower()
+                    or needle in str(m.get("make_model") or "").lower()
+                ]
+                if matching_models:
+                    filtered.append(
+                        {
+                            "make": make_name,
+                            "count": entry.get("count"),
+                            "models": matching_models,
+                        }
+                    )
+                elif make_matches:
+                    filtered.append(
+                        {
+                            "make": make_name,
+                            "count": entry.get("count"),
+                            "models": list(models),
+                        }
+                    )
+            else:
+                filtered.append(
+                    {
+                        "make": make_name,
+                        "count": entry.get("count"),
+                        "models": list(models),
+                    }
+                )
+
+        result: dict[str, Any] = {
+            "makes": filtered,
+            "count": len(filtered),
+            "total_models": sum(len(entry["models"]) for entry in filtered),
+            "total": raw_data.get("total"),
+        }
+        if clean_query:
+            result["query"] = clean_query
+        if clean_make:
+            result["make"] = clean_make
+        return result
+
+    def _fetch_makes_models_raw(self, *, make: str | None, families: str) -> dict[str, Any]:
+        base_params = self._api_params(make=make, families=families)
+        for facet in ("MAKE_MODEL", "MAKE"):
+            query = {**base_params, "aggregations": facet}
+            try:
+                response = self._recherche_get(
+                    f"{RECHERCHE_HOST}/v5/aggregations?{urlencode(query)}",
+                    prime_query=None,
+                    direct_first=True,
+                    kind="aggregations",
+                )
+            except Exception as exc:
+                logger.warning("makes_models aggregation (%s) failed: %s", facet, exc)
+                if facet == "MAKE":
+                    return {"makes": [], "total": None}
+                continue
+
+            if response.status_code >= 400:
+                continue
+            body = self._json_body(response)
+            if not isinstance(body, dict):
+                continue
+            aggs = body.get("aggs") if isinstance(body.get("aggs"), dict) else {}
+            buckets = aggs.get("vehicle.make") or aggs.get("MAKE_MODEL") or aggs.get("MAKE")
+            if not isinstance(buckets, list):
+                continue
+
+            parsed_makes: list[dict[str, Any]] = []
+            for entry in buckets:
+                if not isinstance(entry, dict) or not entry.get("key"):
+                    continue
+                make_name = str(entry["key"]).strip()
+                sub_models: list[dict[str, Any]] = []
+                for sub in entry.get("agg") or []:
+                    if not isinstance(sub, dict) or not sub.get("key"):
+                        continue
+                    model_name = str(sub["key"]).strip()
+                    sub_models.append(
+                        {
+                            "model": model_name,
+                            "count": sub.get("count"),
+                            "make_model": f"{make_name}::{model_name}",
+                        }
+                    )
+                parsed_makes.append(
+                    {
+                        "make": make_name,
+                        "count": entry.get("count"),
+                        "models": sub_models,
+                    }
+                )
+            total = body.get("total")
+            return {
+                "makes": parsed_makes,
+                "total": int(total) if isinstance(total, (int, float)) else None,
+            }
+        return {"makes": [], "total": None}
+
     def health_status(self) -> dict[str, Any]:
         proxy_count = len(self._pool)
         upstream_configured = bool(
@@ -897,6 +1240,9 @@ class CentraleClient:
                 "raw_items": len(self._raw_item_cache),
                 "html_enrichment": len(self._html_cache),
                 "recherche_sessions": len(self._recherche_sessions),
+                "options": len(self._options_cache),
+                "makes_models": len(self._makes_models_cache),
+                "proxy_dns": len(self._dns_cache),
             }
 
     def warmup(self) -> dict[str, Any]:
@@ -1173,7 +1519,55 @@ class CentraleClient:
             len(self._pool),
         )
 
-    def _pick_recherche_proxy(self) -> str | None:
+    def _resolve_proxy(self, proxy: str | None) -> str | None:
+        if not proxy:
+            return None
+        ttl = max(0.0, float(self.settings.centrale_proxy_dns_ttl))
+        if ttl <= 0:
+            return proxy
+        parsed = urlparse(proxy)
+        host = parsed.hostname
+        if not host:
+            return proxy
+        try:
+            ipaddress.ip_address(host)
+            return proxy
+        except ValueError:
+            pass
+
+        now = time.monotonic()
+        ip: str | None = None
+        with self._lock:
+            cached = self._dns_cache.get(host)
+            if cached is not None and now - cached[1] < ttl:
+                ip = cached[0]
+
+        if ip is None:
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or 80, socket.AF_INET, socket.SOCK_STREAM)
+            except OSError:
+                try:
+                    infos = socket.getaddrinfo(host, parsed.port or 80, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                except OSError as exc:
+                    logger.debug("Proxy DNS resolution failed for %s: %s", host, exc)
+                    return proxy
+            if not infos:
+                return proxy
+            ip = str(infos[0][4][0])
+            with self._lock:
+                self._dns_cache[host] = (ip, time.monotonic())
+
+        netloc_host = f"[{ip}]" if ":" in ip else ip
+        if parsed.port is not None:
+            netloc_host = f"{netloc_host}:{parsed.port}"
+        if "@" in parsed.netloc:
+            userinfo, _hostport = parsed.netloc.rsplit("@", 1)
+            netloc = f"{userinfo}@{netloc_host}"
+        else:
+            netloc = netloc_host
+        return urlunparse(parsed._replace(netloc=netloc))
+
+    def _pick_recherche_proxy(self, *, exclude: str | None = None) -> str | None:
         if not self._pool:
             return None
         ttl = max(0.0, float(self.settings.centrale_session_ttl))
@@ -1182,14 +1576,18 @@ class CentraleClient:
             warm_candidates = {
                 line
                 for line, entry in self._recherche_sessions.items()
-                if line is not None and not entry[2] and ttl > 0 and now - entry[1] < ttl
+                if line is not None
+                and line != exclude
+                and not entry[2]
+                and ttl > 0
+                and now - entry[1] < ttl
             }
         if warm_candidates:
             gap = min(max(0.0, float(self.settings.centrale_min_interval)), float(self.settings.centrale_proxy_line_gap))
             preferred = self._pool.acquire_preferred(warm_candidates, min_gap=gap)
             if preferred is not None:
                 return preferred
-        line, wait = self._pool.acquire()
+        line, wait = self._pool.acquire(exclude=exclude)
         if wait > 0:
             time.sleep(wait)
         return line
@@ -1197,27 +1595,47 @@ class CentraleClient:
     def _acquire_recherche_session(self, proxy: str | None) -> requests.Session:
         ttl = max(0.0, float(self.settings.centrale_session_ttl))
         expired_ip = self._pool.session_expired(proxy)
+        ephemeral = False
         with self._lock:
             entry = self._recherche_sessions.get(proxy)
             if entry is not None and not expired_ip and ttl > 0 and time.monotonic() - entry[1] < ttl:
-                entry[2] = True
-                return entry[0]
-            self._drop_recherche_session_locked(proxy)
+                if not entry[2]:
+                    entry[2] = True
+                    return entry[0]
+                ephemeral = True
+            elif entry is not None and entry[2]:
+                ephemeral = True
+            else:
+                self._drop_recherche_session_locked(proxy)
         # Resolve headers outside _lock (may fetch the JS bundle once to extract the public key).
         headers = self._headers(json_accept=True, api=True)
         session = requests.Session(impersonate=random.choice(self.settings.impersonates()))
         session.headers.update(headers)
         if proxy:
-            session.proxies = {"http": proxy, "https": proxy}
+            resolved = self._resolve_proxy(proxy)
+            session.proxies = {"http": resolved, "https": resolved}
+        if ephemeral:
+            return session
         with self._lock:
+            existing = self._recherche_sessions.get(proxy)
+            if existing is not None and existing[2]:
+                return session
             self._recherche_sessions[proxy] = [session, time.monotonic(), True]
             return session
 
     def _release_recherche_session(self, proxy: str | None, session: requests.Session) -> None:
+        close_ephemeral = False
         with self._lock:
             entry = self._recherche_sessions.get(proxy)
             if entry is not None and entry[0] is session:
                 entry[2] = False
+            else:
+                close_ephemeral = True
+        if close_ephemeral:
+            try:
+                session.close()
+            except Exception:
+                pass
 
     def _drop_recherche_session_locked(self, proxy: str | None) -> None:
         entry = self._recherche_sessions.pop(proxy, None)
@@ -1239,7 +1657,8 @@ class CentraleClient:
         session = requests.Session(impersonate=random.choice(self.settings.impersonates()))
         session.headers.update(self._headers(json_accept=True, api=True))
         if proxy:
-            session.proxies = {"http": proxy, "https": proxy}
+            resolved = self._resolve_proxy(proxy)
+            session.proxies = {"http": resolved, "https": resolved}
         with self._lock:
             if self._recherche_session is not None:
                 try:
@@ -1253,6 +1672,98 @@ class CentraleClient:
     def _prime_recherche_query(self, query: dict[str, str]) -> None:
         # Kept as a no-op helper for backwards compatibility: /v5/search works cold without priming.
         return None
+
+    def _recherche_get_with_proxy(
+        self,
+        url: str,
+        proxy: str | None,
+        *,
+        kind: str = "search",
+    ) -> requests.Response:
+        if proxy is None:
+            self._throttle()
+        session = self._acquire_recherche_session(proxy)
+        started = time.monotonic()
+        try:
+            # Stay cookie-less: a replayed DataDome cookie causes guaranteed 403s on /v5/search.
+            session.cookies.clear()
+            response = session.get(url, timeout=self.settings.centrale_timeout, allow_redirects=True)
+            self._count_traffic(response, url, proxy, time.monotonic() - started, kind=kind)
+            if response.status_code in {403, 429}:
+                self._drop_recherche_session(proxy)
+                self._rest_line(proxy, f"HTTP {response.status_code}")
+                raise CentraleError(f"search API HTTP {response.status_code}")
+            self._pool.ok(proxy)
+            return response
+        except CentraleError:
+            raise
+        except Exception as exc:
+            log_traffic("lacentrale", kind, "error", 0, via=line_label(proxy), ms=(time.monotonic() - started) * 1000)
+            self._drop_recherche_session(proxy)
+            self._rest_line(proxy, type(exc).__name__)
+            raise CentraleError(f"search API error: {exc}") from exc
+        finally:
+            self._release_recherche_session(proxy, session)
+
+    def _hedged_recherche_get(
+        self,
+        url: str,
+        *,
+        kind: str = "search",
+    ) -> requests.Response:
+        hedge_after = max(0.0, float(self.settings.centrale_hedge_after))
+        results: queue.Queue[tuple[str, requests.Response | None, Exception | None]] = queue.Queue()
+        first_proxy_holder: list[str | None] = []
+        first_picked = threading.Event()
+
+        def _run(tag: str, exclude: str | None) -> None:
+            try:
+                proxy = self._pick_recherche_proxy(exclude=exclude)
+                if tag == "primary":
+                    first_proxy_holder.append(proxy)
+                    first_picked.set()
+                resp = self._recherche_get_with_proxy(url, proxy, kind=kind)
+                results.put((tag, resp, None))
+            except Exception as exc:
+                if tag == "primary":
+                    first_picked.set()
+                results.put((tag, None, exc))
+
+        t1 = threading.Thread(
+            target=_run,
+            args=("primary", None),
+            name="lacentrale-hedge-primary",
+            daemon=True,
+        )
+        t1.start()
+
+        try:
+            _tag, resp, err = results.get(timeout=hedge_after)
+        except queue.Empty:
+            with self._lock:
+                self._traffic["hedged"] += 1
+            first_picked.wait(timeout=0.05)
+            exclude = first_proxy_holder[0] if first_proxy_holder else None
+            t2 = threading.Thread(
+                target=_run,
+                args=("hedge", exclude),
+                name="lacentrale-hedge-backup",
+                daemon=True,
+            )
+            t2.start()
+
+            errors: list[Exception] = []
+            for _ in range(2):
+                _tag, resp, err = results.get()
+                if err is None and resp is not None:
+                    return resp
+                if err is not None:
+                    errors.append(err)
+            raise errors[-1] if errors else CentraleError("hedged search API failed")
+
+        if err is None and resp is not None:
+            return resp
+        raise err if err is not None else CentraleError("search API failed")
 
     def _recherche_get(
         self,
@@ -1289,31 +1800,11 @@ class CentraleClient:
             finally:
                 self._release_recherche_session(None, direct_session)
 
+        if self._pool and float(self.settings.centrale_hedge_after) > 0:
+            return self._hedged_recherche_get(url, kind=kind)
+
         proxy = self._pick_recherche_proxy()
-        if proxy is None:
-            self._throttle()
-        session = self._acquire_recherche_session(proxy)
-        started = time.monotonic()
-        try:
-            # Stay cookie-less: a replayed DataDome cookie causes guaranteed 403s on /v5/search.
-            session.cookies.clear()
-            response = session.get(url, timeout=self.settings.centrale_timeout, allow_redirects=True)
-            self._count_traffic(response, url, proxy, time.monotonic() - started, kind=kind)
-            if response.status_code in {403, 429}:
-                self._drop_recherche_session(proxy)
-                self._rest_line(proxy, f"HTTP {response.status_code}")
-                raise CentraleError(f"search API HTTP {response.status_code}")
-            self._pool.ok(proxy)
-            return response
-        except CentraleError:
-            raise
-        except Exception as exc:
-            log_traffic("lacentrale", kind, "error", 0, via=line_label(proxy), ms=(time.monotonic() - started) * 1000)
-            self._drop_recherche_session(proxy)
-            self._rest_line(proxy, type(exc).__name__)
-            raise CentraleError(f"search API error: {exc}") from exc
-        finally:
-            self._release_recherche_session(proxy, session)
+        return self._recherche_get_with_proxy(url, proxy, kind=kind)
 
     def _sync_cookies_from_session(self, session: requests.Session) -> None:
         with self._lock:
@@ -1960,7 +2451,8 @@ class CentraleClient:
                 if self._www_cookies:
                     session.cookies.update(self._www_cookies)
             if proxy:
-                session.proxies = {"http": proxy, "https": proxy}
+                resolved = self._resolve_proxy(proxy)
+                session.proxies = {"http": resolved, "https": resolved}
             started = time.monotonic()
             try:
                 response = session.get(url, timeout=self.settings.centrale_timeout, allow_redirects=True)

@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     gh_timeout: float = Field(default=30.0, validation_alias=AliasChoices("GH_TIMEOUT"))
     # Directory listings and recursive trees are capped so one call stays a readable size.
     gh_max_tree_entries: int = Field(default=2000, validation_alias=AliasChoices("GH_MAX_TREE_ENTRIES"))
+    # LRU ETag cache size for conditional GET JSON requests (0 disables caching).
+    gh_cache_max_entries: int = Field(default=512, ge=0, validation_alias=AliasChoices("GH_CACHE_MAX_ENTRIES"))
 
 
 @lru_cache

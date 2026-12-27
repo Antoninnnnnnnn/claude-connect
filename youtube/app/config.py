@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     )
 
     api_key: str = Field(default="", validation_alias=AliasChoices("API_KEY"))
+    connector_key: str = Field(default="", validation_alias=AliasChoices("YT_CONNECTOR_KEY"))
+    # Optional per-minute request cap across authenticated endpoints (0 = disabled).
+    rate_limit: int = Field(default=0, ge=0, validation_alias=AliasChoices("YT_RATE_LIMIT"))
     # Bind loopback only: these services sit behind the local reverse proxy,
     # nothing should reach them from off-box. Override with YT_HOST.
     host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("YT_HOST", "HOST"))
@@ -78,6 +81,8 @@ class Settings(BaseSettings):
     # a short TTL, and a cache of their own so they never evict transcripts.
     yt_browse_cache_ttl: float = Field(default=600.0, validation_alias=AliasChoices("YT_BROWSE_CACHE_TTL"))
     yt_browse_cache_max_entries: int = Field(default=128, validation_alias=AliasChoices("YT_BROWSE_CACHE_MAX_ENTRIES"))
+    # Video metadata changes rarely compared to search listings: keep /video cached longer (1h default).
+    yt_video_cache_ttl: float = Field(default=3600.0, ge=0, validation_alias=AliasChoices("YT_VIDEO_CACHE_TTL"))
     # Upstream pages one call may fetch to reach `limit` (~20 results per search page, ~30 per channel page).
     yt_max_pages: int = Field(default=5, validation_alias=AliasChoices("YT_MAX_PAGES"))
 

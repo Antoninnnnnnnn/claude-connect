@@ -109,6 +109,10 @@ class StoreQuery(Strict):
     open_at: str | None = Field(default=None, max_length=30, description="Heure de Paris : « 23:00 », « 23h », « 23h30 » (aujourd'hui) ou « samedi 23h ». Ajoute open_at_check.is_open, calculé depuis les horaires.")
 
 
+def parse_basket_items(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
 class ItemsQuery(Strict):
     store: str = Field(min_length=10, max_length=600, description=STORE_HELP)
     category: str | None = Field(default=None, max_length=120, description="Catégorie de la carte ou rayon de supermarché : id ou nom (partiel accepté).")
@@ -118,6 +122,7 @@ class ItemsQuery(Strict):
     price_min: float | None = Field(default=None, ge=0, le=10000)
     price_max: float | None = Field(default=None, ge=0, le=10000)
     available_only: bool = Field(default=False, description="Écarte les articles épuisés.")
+    offers_only: bool = Field(default=False, description="Garde uniquement les articles avec une promotion en cours.")
     sort: Literal["menu", "price_asc", "price_desc", "unit_price_asc"] = Field(default="menu", description="menu (ordre de la carte ; avec query : meilleures correspondances d'abord), price_asc, price_desc, ou unit_price_asc (prix au kg/l, courses). Avec query, un tri par prix ne classe que les articles qui correspondent.")
     limit: int = Field(default=30, ge=1, le=200)
     offset: int = Field(default=0, ge=0, le=5000, description="Valeur `next_offset` de la page précédente.")
@@ -145,6 +150,7 @@ class SearchItemsQuery(Strict):
     fields: str | None = Field(default=None, max_length=200, description="Champs à garder, séparés par des virgules (id et store toujours gardés) : ex. name,price,unit_price.")
     price_min: float | None = Field(default=None, ge=0, le=10000)
     price_max: float | None = Field(default=None, ge=0, le=10000)
+    offers_only: bool = Field(default=False, description="Garde uniquement les articles avec une promotion en cours.")
     include_related: bool = Field(default=False, description="Garde aussi les articles sans rapport avec la recherche (match=related).")
     exclude_grocery: bool = Field(default=False, description="Écarte les magasins de courses (supermarchés, épiceries) tout en gardant la liste de magasins d'Uber Eats : pour comparer un plat prêt à manger sans les frites surgelées. Le type vient des produits vus : un magasin de type inconnu est gardé.")
     open_only: bool = Field(default=True, description="Ignore les magasins fermés (true par défaut ici, contrairement à /search : une comparaison de prix n'a pas de sens avec un magasin fermé).")
@@ -152,6 +158,28 @@ class SearchItemsQuery(Strict):
     include_image: bool = False
     store_query: str | None = Field(default=None, min_length=1, max_length=100, description="Choisit les magasins par cette recherche (nom d'enseigne, ex. « mcdonald's ») au lieu de `query`. Indispensable pour un produit propre à une enseigne.")
     store_ids: str | None = Field(default=None, max_length=1500, description="Magasins précis à comparer (ids ou liens, séparés par des virgules) ; remplace la recherche de magasins.")
+
+
+class BasketQuery(Strict):
+    address: str = Field(min_length=2, max_length=200, description=ADDRESS_HELP)
+    items: str = Field(min_length=1, max_length=500, description="Articles du panier séparés par des virgules (1 à 15), ex. « lait,oeufs,pain ».")
+    store_ids: str | None = Field(default=None, max_length=1500, description="Magasins précis à comparer (ids ou liens, séparés par des virgules) ; remplace la recherche de magasins.")
+    stores: int = Field(default=4, ge=1, le=8, description="Nombre de magasins comparés (1 à 8, ignoré avec store_ids).")
+    vertical: Literal["all", "restaurants", "grocery", "alcohol"] = "grocery"
+    open_only: bool = Field(default=True, description="Ignore les magasins fermés.")
+    pickup: bool = Field(default=False, description="À emporter au lieu de livraison.")
+    include_related: bool = Field(default=False, description="Garde aussi les articles sans rapport avec la recherche (match=related).")
+    offers_only: bool = Field(default=False, description="Garde uniquement les articles avec une promotion en cours.")
+
+    @field_validator("items")
+    @classmethod
+    def _items(cls, value: str) -> str:
+        parsed = parse_basket_items(value)
+        if not 1 <= len(parsed) <= 15:
+            raise ValueError("items doit contenir entre 1 et 15 articles séparés par des virgules")
+        if any(len(part) > 100 for part in parsed):
+            raise ValueError("chaque article doit faire au plus 100 caractères")
+        return ",".join(parsed)
 
 
 # ---- response models -----------------------------------------------------------------------
@@ -407,6 +435,36 @@ class SearchItemsData(BaseModel):
     items: list[FoundItem]
 
 
+class BasketMatchedItem(BaseModel):
+    query: str
+    id: str
+    name: str | None = None
+    price: float | None = None
+    unit_price: float | None = None
+    unit: Literal["kg", "l", "piece"] | None = None
+    promotion: str | None = None
+    match: Literal["exact", "name", "partial", "related"] | None = None
+
+
+class BasketStore(BaseModel):
+    store: ItemStore
+    total_price: float
+    matched_count: int
+    requested_count: int
+    missing_items: list[str]
+    matched_items: list[BasketMatchedItem]
+
+
+class BasketData(BaseModel):
+    location: Location
+    requested_items: list[str]
+    stores_searched: int
+    failed_stores: int | None = None
+    hint: str | None = None
+    count: int
+    stores: list[BasketStore]
+
+
 Choice.model_rebuild()
 
 
@@ -425,6 +483,7 @@ _DEFAULT_DESCRIPTIONS = {
     "stores": "Nombre de magasins interrogés.",
     "per_store": "Articles gardés par magasin.",
     "available_only": "Écarte les articles épuisés.",
+    "offers_only": "Garde uniquement les articles avec une promotion en cours.",
     "offset": "Valeur next_offset de la page précédente, à reprendre telle quelle.",
 }
 for _model in list(globals().values()):

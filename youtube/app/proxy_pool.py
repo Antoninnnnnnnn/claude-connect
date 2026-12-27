@@ -12,9 +12,13 @@ Thread-safe; never sleeps.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
+
+
+_SESSION_RE = re.compile(r"session-([^:@\-/]+)")
 
 
 def parse_proxy_line(raw: str) -> str | None:
@@ -52,9 +56,17 @@ def line_label(url: str | None) -> str:
     """Short, secret-free name for logs: the session id if any, else host:port."""
     if not url:
         return "direct"
-    if "session-" in url:
-        return "session-" + url.rsplit("session-", 1)[1].split("@", 1)[0].split(":", 1)[0][-6:]
-    return url.rsplit("@", 1)[-1]
+    if "@" in url:
+        userinfo = url.split("://", 1)[-1].rsplit("@", 1)[0]
+        username = userinfo.split(":", 1)[0]
+        match = _SESSION_RE.search(username)
+        if match:
+            return f"session-{match.group(1)}"
+        return url.rsplit("@", 1)[-1]
+    match = _SESSION_RE.search(url)
+    if match:
+        return f"session-{match.group(1)}"
+    return url.split("://", 1)[-1]
 
 
 class ProxyPool:

@@ -14,9 +14,9 @@ from starlette.routing import Route
 
 from app.config import Settings, get_settings
 from app.mcp_tools import build_mcp, client_args
-from app.models import (AddressData, AddressQuery, CategoriesData, CategoriesQuery, ItemData, ItemQuery, ItemsData,
-                        ItemsQuery, SearchData, SearchItemsData, SearchItemsQuery, SearchQuery, StoreData, StoreQuery,
-                        StoresData, StoresQuery, SuggestionsData, SuggestionsQuery)
+from app.models import (AddressData, AddressQuery, BasketData, BasketQuery, CategoriesData, CategoriesQuery, ItemData,
+                        ItemQuery, ItemsData, ItemsQuery, SearchData, SearchItemsData, SearchItemsQuery, SearchQuery,
+                        StoreData, StoreQuery, StoresData, StoresQuery, SuggestionsData, SuggestionsQuery)
 from app.ue_client import UberEatsClient, UberEatsError
 
 
@@ -186,6 +186,11 @@ def create_app(settings: Settings, client: UberEatsClient | None = None) -> Fast
     async def search_items(params: Annotated[SearchItemsQuery, Query()]):
         """Cherche un plat ou un produit dans les premiers magasins trouvés et compare leurs prix."""
         return {"ok": True, "data": await ubereats.guard(ubereats.search_items(**client_args(params)))}
+
+    @app.get("/basket", operation_id="ubereats_basket", response_model=Success[BasketData], **common)
+    async def basket(params: Annotated[BasketQuery, Query()]):
+        """Compare le prix total d'un panier de plusieurs articles entre plusieurs magasins."""
+        return {"ok": True, "data": await ubereats.guard(ubereats.basket(**client_args(params)))}
 
     app.router.routes.append(Route("/mcp", endpoint=AuthenticatedMcp(), methods=["GET", "POST", "DELETE"]))
     return app

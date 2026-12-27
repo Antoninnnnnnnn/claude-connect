@@ -1,14 +1,17 @@
+import ipaddress
 import json
 import logging
 import math
 import random
 import re
+import socket
 import statistics
 import threading
 import time
 import unicodedata
 import uuid
-from typing import Any
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
+from typing import Any, Callable, TypeVar
 from urllib.parse import parse_qsl, unquote_plus, urlencode, urlparse, urlunparse
 
 from curl_cffi import requests
@@ -86,6 +89,18 @@ class LeboncoinInvalid(LeboncoinError):
     """The caller sent a value we cannot map (unknown category/location): not retryable, HTTP 422."""
 
 
+T = TypeVar("T")
+
+
+class _InFlight:
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+
 class LeboncoinClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -101,10 +116,21 @@ class LeboncoinClient:
                                max_wait=settings.lbc_proxy_max_wait)
         self._gone: dict[str, float] = {}
         self._datadome_saved: dict[str | None, tuple[str, str, str]] = {}
-        self._traffic = {"requests": 0, "wire_bytes": 0, "uncompressed": 0, "line_switches": 0, "web_json": 0, "cache_hits": 0}
+        self._traffic = {
+            "requests": 0,
+            "wire_bytes": 0,
+            "uncompressed": 0,
+            "line_switches": 0,
+            "web_json": 0,
+            "cache_hits": 0,
+            "hedged": 0,
+            "deduped": 0,
+        }
         self._next_data_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._ad_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._search_ad_summaries: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._dns_cache: dict[str, tuple[float, str]] = {}
+        self._inflight: dict[str, _InFlight] = {}
         self._web_until = 0.0  # while in the future, searches and ads are read from the website pages
         self._web_strikes = 0
         self._next_build_id: str | None = None
@@ -124,6 +150,9 @@ class LeboncoinClient:
         radius: int | None = None,
         price_min: float | None = None,
         price_max: float | None = None,
+        owner_type: str | None = None,
+        shippable: bool | None = None,
+        urgent: bool | None = None,
         sort: str = "newest",
         page: int = 1,
         limit: int = 20,
@@ -158,6 +187,9 @@ class LeboncoinClient:
                 radius=radius,
                 price_min=price_min,
                 price_max=price_max,
+                owner_type=owner_type,
+                shippable=shippable,
+                urgent=urgent,
                 sort=sort,
                 page=page_number,
                 url=url,
@@ -262,18 +294,100 @@ class LeboncoinClient:
             data.update({"source": "finder_api", "details_available": True})
         return data
 
+    def ads(
+        self,
+        ad_ids: list[int | str],
+        *,
+        max_workers: int = 4,
+        include_image: bool = False,
+        include_images: bool = False,
+        include_body: bool = True,
+        include_owner: bool = False,
+        include_attributes: bool = False,
+        include_coordinates: bool = False,
+        debug: bool = False,
+        raw: bool = False,
+    ) -> dict[str, Any]:
+        unique_ids = list(dict.fromkeys(str(ad_id).strip() for ad_id in ad_ids if str(ad_id).strip()))
+        if not unique_ids:
+            raise LeboncoinInvalid("At least one ad ID is required")
+        if len(unique_ids) > 20:
+            raise LeboncoinInvalid("At most 20 ad IDs are allowed per batch request")
+        for cid in unique_ids:
+            if not cid.isdigit() or int(cid) < 1:
+                raise LeboncoinInvalid(f"Invalid ad ID: {cid}")
+
+        fetched: dict[str, dict[str, Any]] = {}
+        failed: dict[str, str] = {}
+
+        def fetch_one(cid: str) -> tuple[str, dict[str, Any] | None, str | None]:
+            try:
+                res = self.ad(
+                    cid,
+                    include_image=include_image,
+                    include_images=include_images,
+                    include_body=include_body,
+                    include_owner=include_owner,
+                    include_attributes=include_attributes,
+                    include_coordinates=include_coordinates,
+                    debug=debug,
+                    raw=raw,
+                )
+                return cid, res["item"], None
+            except Exception as exc:
+                return cid, None, str(exc)
+
+        workers = max(1, min(int(max_workers), len(unique_ids), 8))
+        if workers == 1:
+            results = [fetch_one(cid) for cid in unique_ids]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(fetch_one, unique_ids))
+
+        for cid, item, err in results:
+            if item is not None:
+                fetched[cid] = item
+            elif err is not None:
+                failed[cid] = err
+
+        items = [fetched[cid] for cid in unique_ids if cid in fetched]
+        errors = {cid: failed[cid] for cid in unique_ids if cid in failed}
+        return {"items": items, "errors": errors}
+
     def price_stats(self, **kwargs: Any) -> PriceStats:
         kwargs["limit"] = min(max(int(kwargs.get("limit") or 70), 1), FRONTEND_PAGE_SIZE * self.settings.lbc_max_pages_per_search)
         result = self.search(**kwargs)
-        prices = [item["price"] for item in result["items"] if item.get("price") is not None]
+        prices = sorted(item["price"] for item in result["items"] if item.get("price") is not None)
+        total = result.get("pagination", {}).get("total")
+        if len(prices) >= 2:
+            quartiles = statistics.quantiles(prices, n=4, method="inclusive")
+            p25, p75 = quartiles[0], quartiles[2]
+        elif len(prices) == 1:
+            p25 = p75 = prices[0]
+        else:
+            p25 = p75 = None
         return PriceStats(
             count=len(prices),
-            min=min(prices) if prices else None,
-            max=max(prices) if prices else None,
+            min=prices[0] if prices else None,
+            max=prices[-1] if prices else None,
             median=statistics.median(prices) if prices else None,
+            mean=round(statistics.mean(prices), 2) if prices else None,
+            p25=p25,
+            p75=p75,
+            total=total,
             sample_size=len(result["items"]),
             failures=result.get("failures") or [],
         )
+
+    def warm(self) -> bool:
+        """Pre-warm a web session and learn the Next.js buildId in the background."""
+        try:
+            self._fetch_next_data(f"{LEBONCOIN_HOST}/recherche?text=velo&sort=time&order=desc")
+            logger.info("leboncoin: warm-up completed (buildId=%s)", self._next_build_id)
+            return True
+        except Exception as exc:
+            logger.warning("leboncoin: warm-up failed: %s", exc)
+            return False
 
     def metadata(self) -> dict[str, Any]:
         categories = []
@@ -292,6 +406,7 @@ class LeboncoinClient:
             "categories": categories,
             "category_aliases": CATEGORY_ALIASES,
             "sorts": sorted(SORT_PARAMS),
+            "owner_types": ["private", "pro"],
             "location_formats": ["dept:75", "region:11", "paris", "ile_de_france", "d_75", "r_11", "48.8566,2.3522,10000"],
             "enriched_fields": [
                 "condition",
@@ -307,48 +422,114 @@ class LeboncoinClient:
             ],
         }
 
-    def _fetch_search_json(self, search_url: str, page_number: int, page_size: int = FRONTEND_PAGE_SIZE) -> dict[str, Any]:
-        page_size = max(1, min(int(page_size), FRONTEND_PAGE_SIZE))
-        page_url = self._with_page(search_url, page_number)
-        full_key = f"{page_url}|{FRONTEND_PAGE_SIZE}"
-        cache_key = f"{page_url}|{page_size}"
-        cached = self._cached_json(full_key)
-        if cached is not None:
-            if page_size < FRONTEND_PAGE_SIZE and isinstance(cached.get("ads"), list):
-                return {**cached, "ads": cached["ads"][:page_size]}
-            return cached
-        if cache_key != full_key:
-            cached = self._cached_json(cache_key)
-            if cached is not None:
-                return cached
+    def _single_flight(self, key: str, fn: Callable[[], T]) -> T:
+        """Deduplicate concurrent identical upstream requests under `key`."""
+        with self._lock:
+            flight = self._inflight.get(key)
+            if flight is None:
+                flight = _InFlight()
+                self._inflight[key] = flight
+                leader = True
+            else:
+                leader = False
+                self._traffic["deduped"] += 1
+        if not leader:
+            flight.event.wait()
+            if flight.error is not None:
+                raise flight.error
+            return flight.result
+        try:
+            result = fn()
+            flight.result = result
+            return result
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with self._lock:
+                self._inflight.pop(key, None)
+            flight.event.set()
+
+    def _build_search_payload(self, search_url: str, page_size: int, page_number: int) -> dict[str, Any]:
         if build_search_payload_with_url is None:
             raise LeboncoinError("lbc package is not available to build search payloads")
-        payload = build_search_payload_with_url(url=search_url, limit=page_size, page=page_number)
+        parsed = urlparse(search_url)
+        qparams = parse_qsl(parsed.query, keep_blank_values=True)
+        # Work around lbc==1.1.3 bug: `shippable=1` without `locations=...` raises KeyError('location').
+        shippable_flag = any(k == "shippable" and v == "1" for k, v in qparams)
+        remaining = [(k, v) for k, v in qparams if k != "shippable"]
+        if remaining:
+            clean_url = urlunparse(parsed._replace(query=urlencode(remaining)))
+            payload = build_search_payload_with_url(url=clean_url, limit=page_size, page=page_number)
+        else:
+            payload = {
+                "filters": {},
+                "limit": page_size,
+                "limit_alu": 0,
+                "offset": FRONTEND_PAGE_SIZE * (page_number - 1),
+                "disable_total": False,
+                "extend": True,
+                "listing_source": "direct-search" if page_number == 1 else "pagination",
+            }
         self._sanitize_payload(payload)
+        if shippable_flag:
+            payload.setdefault("filters", {}).setdefault("location", {})["shippable"] = True
         # Keep the web page semantics (a page is always FRONTEND_PAGE_SIZE ads wide) while
         # only downloading the ads we actually return: saves proxy bandwidth on small limits.
         payload["offset"] = FRONTEND_PAGE_SIZE * (page_number - 1)
         payload["limit_alu"] = 0  # drop sponsored "a la une" ads, they are never returned
         payload["disable_total"] = False
         payload.setdefault("filters", {}).setdefault("enums", {}).setdefault("ad_type", ["offer"])
-        used_web = False
+        return payload
 
-        def api_fetch(probe: bool) -> dict[str, Any]:
-            if probe:
-                return self._request_json("POST", SEARCH_ENDPOINT, payload=payload, max_attempts=1)
-            return self._request_json("POST", SEARCH_ENDPOINT, payload=payload)
+    def _fetch_search_json(self, search_url: str, page_number: int, page_size: int = FRONTEND_PAGE_SIZE) -> dict[str, Any]:
+        page_size = max(1, min(int(page_size), FRONTEND_PAGE_SIZE))
+        page_url = self._with_page(search_url, page_number)
+        full_key = f"{page_url}|{FRONTEND_PAGE_SIZE}"
+        cache_key = f"{page_url}|{page_size}"
 
-        def web_fetch() -> dict[str, Any]:
-            nonlocal used_web
-            used_web = True
-            return self._search_from_web(page_url)
+        def check_cache() -> dict[str, Any] | None:
+            cached = self._cached_json(full_key)
+            if cached is not None:
+                if page_size < FRONTEND_PAGE_SIZE and isinstance(cached.get("ads"), list):
+                    return {**cached, "ads": cached["ads"][:page_size]}
+                return cached
+            if cache_key != full_key:
+                return self._cached_json(cache_key)
+            return None
 
-        data = self._api_or_web(api_fetch, web_fetch)
-        # Web pages always carry all 35 ads: cache the full page under full_key so any smaller/larger
-        # limit on the same search page hits the cache without another 170-290 KB fetch.
-        self._store_json(full_key if used_web else cache_key, data)
-        self._remember_search_ads(data.get("ads") or [])
-        if used_web and page_size < FRONTEND_PAGE_SIZE and isinstance(data.get("ads"), list):
+        cached = check_cache()
+        if cached is not None:
+            return cached
+
+        flight_key = full_key if self.web_fallback_active() else cache_key
+
+        def load() -> dict[str, Any]:
+            hit = check_cache()
+            if hit is not None:
+                return hit
+            payload = self._build_search_payload(search_url, page_size, page_number)
+            used_web = False
+
+            def api_fetch(probe: bool) -> dict[str, Any]:
+                if probe:
+                    return self._request_json("POST", SEARCH_ENDPOINT, payload=payload, max_attempts=1)
+                return self._request_json("POST", SEARCH_ENDPOINT, payload=payload)
+
+            def web_fetch() -> dict[str, Any]:
+                nonlocal used_web
+                used_web = True
+                return self._search_from_web(page_url)
+
+            data = self._api_or_web(api_fetch, web_fetch)
+            # Web pages always carry all 35 ads: cache the full page under full_key so any smaller/larger
+            # limit on the same search page hits the cache without another 170-290 KB fetch.
+            self._store_json(full_key if used_web else cache_key, data)
+            self._remember_search_ads(data.get("ads") or [])
+            return data
+
+        data = self._single_flight(flight_key, load)
+        if page_size < FRONTEND_PAGE_SIZE and isinstance(data.get("ads"), list) and len(data["ads"]) > page_size:
             return {**data, "ads": data["ads"][:page_size]}
         return data
 
@@ -411,6 +592,49 @@ class LeboncoinClient:
                     return preferred
         return self._pick_proxy(attempt)
 
+    def _resolve_proxy(self, proxy: str | None) -> str | None:
+        """Resolve proxy hostname to a cached IPv4 address to avoid slow DNS lookups on the hot path."""
+        if not proxy:
+            return proxy
+        ttl = max(0.0, float(self.settings.lbc_proxy_dns_ttl))
+        if ttl <= 0:
+            return proxy
+        parsed = urlparse(proxy)
+        hostname = parsed.hostname
+        if not hostname:
+            return proxy
+        try:
+            ipaddress.ip_address(hostname)
+            return proxy
+        except ValueError:
+            pass
+
+        now = time.monotonic()
+        ip: str | None = None
+        with self._lock:
+            cached = self._dns_cache.get(hostname)
+            if cached is not None and now - cached[0] < ttl:
+                ip = cached[1]
+        if ip is None:
+            try:
+                infos = socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM)
+                if not infos:
+                    return proxy
+                ip = str(infos[0][4][0])
+                with self._lock:
+                    self._dns_cache[hostname] = (time.monotonic(), ip)
+            except OSError:
+                return proxy
+
+        netloc = parsed.netloc
+        if "@" in netloc:
+            userinfo, _ = netloc.rsplit("@", 1)
+            prefix = f"{userinfo}@"
+        else:
+            prefix = ""
+        port_str = f":{parsed.port}" if parsed.port is not None else ""
+        return urlunparse(parsed._replace(netloc=f"{prefix}{ip}{port_str}"))
+
     def _acquire_web_session(self, proxy: str | None) -> tuple[Any, bool]:
         """Reuse a warm browser session per sticky line (keeps datadome cookie + TLS/H2 alive)."""
         ttl = max(0.0, float(self.settings.lbc_session_ttl))
@@ -420,10 +644,16 @@ class LeboncoinClient:
             if entry is not None and not expired_ip and ttl > 0 and time.monotonic() - entry[1] < ttl:
                 entry[3] = True
                 return entry[0], bool(entry[2])
+        resolved = self._resolve_proxy(proxy)
+        with self._lock:
+            entry = self._web_sessions.get(proxy)
+            if entry is not None and not expired_ip and ttl > 0 and time.monotonic() - entry[1] < ttl:
+                entry[3] = True
+                return entry[0], bool(entry[2])
             self._drop_web_session_locked(proxy)
             session = requests.Session(impersonate="chrome_android")
-            if proxy:
-                session.proxies = {"http": proxy, "https": proxy}
+            if resolved:
+                session.proxies = {"http": resolved, "https": resolved}
             self._web_sessions[proxy] = [session, time.monotonic(), False, True]
             return session, False
 
@@ -538,8 +768,58 @@ class LeboncoinClient:
             logger.warning("leboncoin web page attempt %s failed via %s: %s", attempt + 1, "proxy" if proxy else "direct", last_error)
         raise LeboncoinError(f"Leboncoin web page failed after retries: {last_error}")
 
+    def _hedged_fetch_next_data(self, url: str) -> dict[str, Any]:
+        """Race a slow web exit against a second proxy line after `lbc_hedge_after` seconds."""
+        hedge_after = max(0.0, float(self.settings.lbc_hedge_after))
+        proxy_active = (
+            len(self._pool) >= 2
+            and (self.settings.lbc_proxy_always or time.monotonic() < self._proxy_until)
+        )
+        if hedge_after <= 0 or not proxy_active:
+            return self._fetch_next_data(url)
+
+        def run_in_daemon() -> Future[dict[str, Any]]:
+            fut: Future[dict[str, Any]] = Future()
+
+            def worker() -> None:
+                try:
+                    fut.set_result(self._fetch_next_data(url))
+                except BaseException as exc:
+                    fut.set_exception(exc)
+
+            threading.Thread(target=worker, name="lbc-hedge", daemon=True).start()
+            return fut
+
+        first = run_in_daemon()
+        done, _ = futures_wait([first], timeout=hedge_after)
+        if first in done:
+            return first.result()
+
+        with self._lock:
+            self._traffic["hedged"] += 1
+        logger.debug("leboncoin: hedging slow web request after %.2fs for %s", hedge_after, url)
+        second = run_in_daemon()
+
+        done, pending = futures_wait([first, second], return_when=FIRST_COMPLETED)
+        first_err: BaseException | None = None
+        for fut in done:
+            try:
+                return fut.result()
+            except LeboncoinNotFound:
+                raise
+            except BaseException as exc:
+                first_err = exc
+
+        for fut in pending:
+            try:
+                return fut.result()
+            except BaseException as exc:
+                first_err = exc
+        assert first_err is not None
+        raise first_err
+
     def _search_from_web(self, page_url: str) -> dict[str, Any]:
-        data = self._fetch_next_data(page_url)
+        data = self._hedged_fetch_next_data(page_url)
         found = ((data.get("props") or {}).get("pageProps") or {}).get("searchData")
         if not isinstance(found, dict) or not isinstance(found.get("ads"), list):
             raise LeboncoinError("Leboncoin web page carries no search data")
@@ -548,7 +828,7 @@ class LeboncoinClient:
         return out
 
     def _ad_from_web(self, ad_id: str) -> dict[str, Any]:
-        data = self._fetch_next_data(f"{LEBONCOIN_HOST}/ad/collection/{ad_id}")
+        data = self._hedged_fetch_next_data(f"{LEBONCOIN_HOST}/ad/collection/{ad_id}")
         ad = ((data.get("props") or {}).get("pageProps") or {}).get("ad")
         if not isinstance(ad, dict) or not ad:
             raise LeboncoinNotFound("Leboncoin resource not found")
@@ -607,22 +887,32 @@ class LeboncoinClient:
                     self._traffic["cache_hits"] += 1
                     log_traffic("leboncoin", "ad", "cache", 0)
                     return summary[1]
-        def api_fetch(probe: bool) -> dict[str, Any]:
-            url = AD_ENDPOINT.format(ad_id=ad_id)
-            if probe:
-                return self._request_json("GET", url, needs_cookie=True, max_attempts=1)
-            return self._request_json("GET", url, needs_cookie=True)
 
-        try:
-            data = self._api_or_web(api_fetch, lambda: self._ad_from_web(ad_id))
-        except LeboncoinNotFound:
-            with self._lock:
-                self._gone[ad_id] = time.time()
-                if len(self._gone) > 20000:
-                    self._gone.pop(next(iter(self._gone)))
-            raise
-        self._store_json(cache_key, data)
-        return data
+        def load() -> dict[str, Any]:
+            if ad_id in self._gone:
+                raise LeboncoinNotFound("Leboncoin resource not found")
+            hit = self._cached_json(cache_key, ttl=self.settings.lbc_ad_cache_ttl)
+            if hit is not None:
+                return hit
+
+            def api_fetch(probe: bool) -> dict[str, Any]:
+                url = AD_ENDPOINT.format(ad_id=ad_id)
+                if probe:
+                    return self._request_json("GET", url, needs_cookie=True, max_attempts=1)
+                return self._request_json("GET", url, needs_cookie=True)
+
+            try:
+                data = self._api_or_web(api_fetch, lambda: self._ad_from_web(ad_id))
+            except LeboncoinNotFound:
+                with self._lock:
+                    self._gone[ad_id] = time.time()
+                    if len(self._gone) > 20000:
+                        self._gone.pop(next(iter(self._gone)))
+                raise
+            self._store_json(cache_key, data)
+            return data
+
+        return self._single_flight(cache_key, load)
 
     def _cache_for_key(self, key: str) -> tuple[dict[str, tuple[float, dict[str, Any]]], int]:
         if key.startswith("ad:"):
@@ -662,8 +952,9 @@ class LeboncoinClient:
         impersonate = random.choice(self.settings.impersonates())
         session = requests.Session(impersonate=impersonate)
         session.headers.update(self._headers(impersonate))
-        if proxy:
-            session.proxies = {"http": proxy, "https": proxy}
+        resolved = self._resolve_proxy(proxy)
+        if resolved:
+            session.proxies = {"http": resolved, "https": resolved}
         return session
 
     def _acquire_session(self, proxy: str | None) -> Any:
@@ -674,8 +965,16 @@ class LeboncoinClient:
             entry = self._sessions.get(proxy)
             if entry is not None and not expired_ip and ttl > 0 and time.monotonic() - entry[1] < ttl:
                 return entry[0]
+        session = self._new_session(proxy)
+        with self._lock:
+            entry = self._sessions.get(proxy)
+            if entry is not None and not expired_ip and ttl > 0 and time.monotonic() - entry[1] < ttl:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                return entry[0]
             self._drop_session_locked(proxy)
-            session = self._new_session(proxy)
             self._sessions[proxy] = (session, time.monotonic())
             return session
 
@@ -703,6 +1002,7 @@ class LeboncoinClient:
             self._next_data_cache.clear()
             self._ad_cache.clear()
             self._search_ad_summaries.clear()
+            self._dns_cache.clear()
 
     def cache_stats(self) -> dict[str, Any]:
         with self._lock:
@@ -711,6 +1011,7 @@ class LeboncoinClient:
                 "ad": len(self._ad_cache),
                 "search_summaries": len(self._search_ad_summaries),
                 "web_sessions": len(self._web_sessions),
+                "dns_entries": len(self._dns_cache),
                 "has_build_id": bool(self._next_build_id),
             }
 
@@ -948,6 +1249,9 @@ class LeboncoinClient:
         sort: str,
         page: int,
         url: str | None,
+        owner_type: str | None = None,
+        shippable: bool | None = None,
+        urgent: bool | None = None,
     ) -> str:
         if url:
             parsed_url = urlparse(url if url.startswith("http") else f"{LEBONCOIN_HOST}{url}")
@@ -971,6 +1275,15 @@ class LeboncoinClient:
         price_value = self._range_value(price_min, price_max)
         if price_value:
             params["price"] = price_value
+        if owner_type is not None:
+            clean_owner = owner_type.strip().lower()
+            if clean_owner not in {"private", "pro"}:
+                raise LeboncoinInvalid(f"Invalid owner_type: {owner_type} (expected 'private' or 'pro')")
+            params["owner_type"] = clean_owner
+        if shippable:
+            params["shippable"] = "1"
+        if urgent:
+            params["urgent"] = "1"
         params.update(SORT_PARAMS.get(self._key(sort), SORT_PARAMS["newest"]))
         if page > 1:
             params["page"] = str(page)

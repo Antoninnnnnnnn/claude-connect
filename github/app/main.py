@@ -6,11 +6,11 @@ import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
@@ -132,7 +132,8 @@ async def http_error_handler(_: Request, exc: StarletteHTTPException) -> JSONRes
         return error_response(
             404,
             "Unknown endpoint. Supported: /repos, /<owner>/<repo>, .../tree, .../blob, .../raw, "
-            ".../commits, .../commit/<sha>, .../branches, .../archive, and git clone/push",
+            ".../commits, .../commit/<sha>, .../branches, .../archive, .../pulls, .../issues, "
+            ".../search, .../actions/runs, and git clone/push",
             "unknown_endpoint",
         )
     return error_response(exc.status_code, str(exc.detail), "invalid_request", getattr(exc, "headers", None))
@@ -292,7 +293,14 @@ def stream_back(upstream, *, media_type: str, extra: dict[str, str] | None = Non
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    return {"ok": True, "data": {"status": "up", "token_configured": bool(settings.github_token.strip())}}
+    return {
+        "ok": True,
+        "data": {
+            "status": "up",
+            "token_configured": bool(settings.github_token.strip()),
+            "cache": github.cache_stats(),
+        },
+    }
 
 
 @app.get("/repos", dependencies=[Depends(require_api_key)])
@@ -570,3 +578,284 @@ async def archive(owner: str, repo: str, name: str) -> Response:
     )
     filename = f"{repo}-{ref.replace('/', '-')}{suffix}"
     return stream_back(upstream, media_type=media_type, extra={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+# --- Pull requests, issues, search, Actions ---------------------------------------
+
+SEARCH_SCOPE_RE = re.compile(r"(?:^|\s)-?(?:repo|org|user):", re.IGNORECASE)
+
+
+def compact_pull(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "number": raw.get("number"),
+        "title": raw.get("title"),
+        "state": raw.get("state"),
+        "draft": bool(raw.get("draft", False)),
+        "user": (raw.get("user") or {}).get("login"),
+        "head": (raw.get("head") or {}).get("ref"),
+        "base": (raw.get("base") or {}).get("ref"),
+        "labels": [label.get("name") for label in raw.get("labels") or [] if isinstance(label, dict)],
+        "created_at": raw.get("created_at"),
+        "updated_at": raw.get("updated_at"),
+        "merged_at": raw.get("merged_at"),
+        "html_url": raw.get("html_url"),
+    }
+
+
+def compact_issue(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "number": raw.get("number"),
+        "title": raw.get("title"),
+        "state": raw.get("state"),
+        "user": (raw.get("user") or {}).get("login"),
+        "labels": [label.get("name") for label in raw.get("labels") or [] if isinstance(label, dict)],
+        "assignees": [a.get("login") for a in raw.get("assignees") or [] if isinstance(a, dict)],
+        "comments_count": raw.get("comments"),
+        "is_pull_request": "pull_request" in raw,
+        "created_at": raw.get("created_at"),
+        "updated_at": raw.get("updated_at"),
+        "closed_at": raw.get("closed_at"),
+        "html_url": raw.get("html_url"),
+    }
+
+
+def compact_comment(raw: dict[str, Any], *, is_review: bool = False) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": raw.get("id"),
+        "user": (raw.get("user") or {}).get("login"),
+        "body": raw.get("body"),
+        "created_at": raw.get("created_at"),
+        "updated_at": raw.get("updated_at"),
+    }
+    if is_review:
+        entry["path"] = raw.get("path")
+        entry["line"] = raw.get("line") if raw.get("line") is not None else raw.get("original_line")
+    return entry
+
+
+def format_diff_files(raw_files: list[dict[str, Any]], *, include_patch: bool = True) -> list[dict[str, Any]]:
+    budget = MAX_COMMIT_PATCH_CHARS
+    files = []
+    for item in raw_files:
+        entry: dict[str, Any] = {
+            "path": item.get("filename"),
+            "status": item.get("status"),
+            "additions": item.get("additions"),
+            "deletions": item.get("deletions"),
+        }
+        if item.get("previous_filename"):
+            entry["previous_path"] = item["previous_filename"]
+        if include_patch:
+            text = item.get("patch")
+            if text is None:
+                entry["patch"] = None
+            else:
+                keep = min(len(text), MAX_PATCH_CHARS, budget)
+                budget -= keep
+                entry["patch"] = text[:keep]
+                if keep < len(text):
+                    entry["patch_truncated"] = True
+        files.append(entry)
+    return files
+
+
+@app.get("/{owner}/{repo}/pulls", dependencies=[Depends(require_api_key)])
+async def list_pulls(
+    owner: str,
+    repo: str,
+    state: Literal["open", "closed", "all"] = Query(default="open"),
+    sort: Literal["created", "updated", "popularity", "long-running"] = Query(default="created"),
+    direction: Literal["asc", "desc"] | None = Query(default=None),
+    per_page: int = Query(default=30, ge=1, le=100),
+    page: int = Query(default=1, ge=1),
+) -> dict[str, Any]:
+    owner, repo = repo_name(owner, repo)
+    params: dict[str, Any] = {"state": state, "sort": sort, "per_page": per_page, "page": page}
+    if direction is not None:
+        params["direction"] = direction
+    raw = await github.api_json(f"/repos/{owner}/{repo}/pulls", params)
+    items = [compact_pull(item) for item in raw]
+    return {"ok": True, "data": {"page": page, "count": len(items), "has_more": len(items) == per_page, "pulls": items}}
+
+
+@app.get("/{owner}/{repo}/pulls/{number}", dependencies=[Depends(require_api_key)])
+async def get_pull(
+    owner: str,
+    repo: str,
+    number: int = Path(ge=1),
+    include_files: bool = Query(default=False),
+    include_comments: bool = Query(default=False),
+) -> dict[str, Any]:
+    owner, repo = repo_name(owner, repo)
+    raw = await github.api_json(f"/repos/{owner}/{repo}/pulls/{number}")
+    detail: dict[str, Any] = {
+        **compact_pull(raw),
+        "body": raw.get("body"),
+        "merged": bool(raw.get("merged", False)),
+        "mergeable": raw.get("mergeable"),
+        "commits": raw.get("commits"),
+        "additions": raw.get("additions"),
+        "deletions": raw.get("deletions"),
+        "changed_files": raw.get("changed_files"),
+        "comments_count": raw.get("comments"),
+        "review_comments_count": raw.get("review_comments"),
+        "head_sha": (raw.get("head") or {}).get("sha"),
+        "base_sha": (raw.get("base") or {}).get("sha"),
+    }
+    if include_files:
+        raw_files = await github.api_json(f"/repos/{owner}/{repo}/pulls/{number}/files", {"per_page": 100})
+        detail["files"] = format_diff_files(raw_files, include_patch=True)
+    if include_comments:
+        raw_issue_comments = await github.api_json(
+            f"/repos/{owner}/{repo}/issues/{number}/comments", {"per_page": 100}
+        )
+        raw_review_comments = await github.api_json(
+            f"/repos/{owner}/{repo}/pulls/{number}/comments", {"per_page": 100}
+        )
+        detail["comments"] = [compact_comment(c) for c in raw_issue_comments]
+        detail["review_comments"] = [compact_comment(c, is_review=True) for c in raw_review_comments]
+    return {"ok": True, "data": detail}
+
+
+@app.get("/{owner}/{repo}/issues", dependencies=[Depends(require_api_key)])
+async def list_issues(
+    owner: str,
+    repo: str,
+    state: Literal["open", "closed", "all"] = Query(default="open"),
+    labels: str | None = Query(default=None),
+    include_prs: bool = Query(default=False),
+    per_page: int = Query(default=30, ge=1, le=100),
+    page: int = Query(default=1, ge=1),
+) -> dict[str, Any]:
+    owner, repo = repo_name(owner, repo)
+    params: dict[str, Any] = {"state": state, "per_page": per_page, "page": page}
+    if labels:
+        params["labels"] = labels
+    raw = await github.api_json(f"/repos/{owner}/{repo}/issues", params)
+    filtered = raw if include_prs else [item for item in raw if "pull_request" not in item]
+    items = [compact_issue(item) for item in filtered]
+    return {"ok": True, "data": {"page": page, "count": len(items), "has_more": len(raw) == per_page, "issues": items}}
+
+
+@app.get("/{owner}/{repo}/issues/{number}", dependencies=[Depends(require_api_key)])
+async def get_issue(
+    owner: str,
+    repo: str,
+    number: int = Path(ge=1),
+    include_comments: bool = Query(default=True),
+) -> dict[str, Any]:
+    owner, repo = repo_name(owner, repo)
+    raw = await github.api_json(f"/repos/{owner}/{repo}/issues/{number}")
+    detail: dict[str, Any] = {
+        **compact_issue(raw),
+        "body": raw.get("body"),
+    }
+    if include_comments:
+        raw_comments = await github.api_json(
+            f"/repos/{owner}/{repo}/issues/{number}/comments", {"per_page": 100}
+        )
+        detail["comments"] = [compact_comment(c) for c in raw_comments]
+    return {"ok": True, "data": detail}
+
+
+@app.get("/{owner}/{repo}/search", dependencies=[Depends(require_api_key)])
+async def search_repo(
+    owner: str,
+    repo: str,
+    q: str = Query(..., min_length=1, max_length=256),
+    type: Literal["code", "issues", "commits"] = Query(default="code"),
+    per_page: int = Query(default=30, ge=1, le=100),
+    page: int = Query(default=1, ge=1),
+) -> dict[str, Any]:
+    owner, repo = repo_name(owner, repo)
+    query = q.strip()
+    if not query:
+        raise BadRequest("Search query must not be empty")
+    if SEARCH_SCOPE_RE.search(query):
+        raise BadRequest("Search query cannot override repository scope (repo:/org:/user: qualifiers are not allowed)")
+    scoped_q = f"{query} repo:{owner}/{repo}"
+    raw = await github.api_json(f"/search/{type}", {"q": scoped_q, "per_page": per_page, "page": page})
+    raw_items = raw.get("items") or []
+    if type == "code":
+        items = [
+            {
+                "name": item.get("name"),
+                "path": item.get("path"),
+                "sha": item.get("sha"),
+                "html_url": item.get("html_url"),
+            }
+            for item in raw_items
+        ]
+    elif type == "issues":
+        items = [compact_issue(item) for item in raw_items]
+    else:
+        items = [
+            {
+                "sha": item.get("sha"),
+                "message": ((item.get("commit") or {}).get("message") or "").strip(),
+                "author": ((item.get("commit") or {}).get("author") or {}).get("name"),
+                "date": ((item.get("commit") or {}).get("author") or {}).get("date"),
+                "html_url": item.get("html_url"),
+            }
+            for item in raw_items
+        ]
+    return {
+        "ok": True,
+        "data": {
+            "query": query,
+            "type": type,
+            "page": page,
+            "total_count": raw.get("total_count", len(items)),
+            "incomplete_results": bool(raw.get("incomplete_results", False)),
+            "count": len(items),
+            "has_more": len(items) == per_page,
+            "items": items,
+        },
+    }
+
+
+@app.get("/{owner}/{repo}/actions/runs", dependencies=[Depends(require_api_key)])
+async def list_action_runs(
+    owner: str,
+    repo: str,
+    status: str | None = Query(default=None),
+    branch: str | None = Query(default=None),
+    per_page: int = Query(default=30, ge=1, le=100),
+    page: int = Query(default=1, ge=1),
+) -> dict[str, Any]:
+    owner, repo = repo_name(owner, repo)
+    params: dict[str, Any] = {"per_page": per_page, "page": page}
+    if status:
+        params["status"] = status
+    if branch:
+        params["branch"] = check_ref(branch)
+    raw = await github.api_json(f"/repos/{owner}/{repo}/actions/runs", params)
+    raw_runs = raw.get("workflow_runs") or []
+    runs = [
+        {
+            "id": run.get("id"),
+            "name": run.get("name"),
+            "workflow_id": run.get("workflow_id"),
+            "run_number": run.get("run_number"),
+            "event": run.get("event"),
+            "status": run.get("status"),
+            "conclusion": run.get("conclusion"),
+            "head_branch": run.get("head_branch"),
+            "head_sha": run.get("head_sha"),
+            "actor": (run.get("actor") or {}).get("login"),
+            "created_at": run.get("created_at"),
+            "updated_at": run.get("updated_at"),
+            "html_url": run.get("html_url"),
+        }
+        for run in raw_runs
+    ]
+    return {
+        "ok": True,
+        "data": {
+            "page": page,
+            "total_count": raw.get("total_count", len(runs)),
+            "count": len(runs),
+            "has_more": len(runs) == per_page,
+            "runs": runs,
+        },
+    }
